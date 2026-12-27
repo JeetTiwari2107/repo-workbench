@@ -90,11 +90,12 @@ export async function resolveGitPath(selectedRoot, candidate) {
     throw new Error('A valid repository-relative file path is required.');
   }
   if (path.isAbsolute(candidate) || path.win32.isAbsolute(candidate) || hasDrivePrefix(candidate)) throw new Error('File path must be relative to the repository.');
-  if (containsTraversal(candidate)) throw new Error('File path traversal is not allowed.');
+  const separator = process.platform === 'win32' ? /[\\/]+/ : '/';
+  const parts = candidate.split(separator).filter((part) => part && part !== '.');
+  if (parts.includes('..')) throw new Error('File path traversal is not allowed.');
+  if (parts.length === 0 || parts.some((part) => part.toLowerCase() === '.git')) throw new Error('A working tree file path is required.');
 
   const root = await realpath(selectedRoot);
-  const parts = candidate.split(/[\\/]+/).filter((part) => part && part !== '.');
-  if (parts.length === 0 || parts.some((part) => part.toLowerCase() === '.git')) throw new Error('A working tree file path is required.');
   if (hasWindowsAlias(parts)) {
     throw new Error('Windows file aliases are not supported.');
   }

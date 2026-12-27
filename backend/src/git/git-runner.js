@@ -37,6 +37,12 @@ function gitEnvironment() {
   return env;
 }
 
+export function gitPathLengthMessage(stderr) {
+  return /\b(?:file\s?name(?: or extension)?|path(?:name)?) (?:is )?too long\b/i.test(stderr)
+    ? 'Git could not access a path because it is too long. Use a shorter checkout or local remote path, then retry.'
+    : null;
+}
+
 export async function runGit(cwd, args, { timeoutMs = 10_000, outputLimit = defaultOutputLimit } = {}) {
   if (typeof cwd !== 'string' || !Array.isArray(args) || args.some((arg) => typeof arg !== 'string' || arg.includes('\0'))) {
     return Promise.reject(new TypeError('Git requires a working directory and a string argument list.'));

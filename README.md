@@ -35,7 +35,7 @@ Open [http://127.0.0.1:3000](http://127.0.0.1:3000) and keep the terminal runnin
 | Launch option | What opens |
 | --- | --- |
 | `--repo <path>` | One existing Git working tree. Point it to the repository directory containing `.git/`. |
-| `--root <path>` | A workspace folder in which Repo Workbench looks for repositories. If it finds none, **Initialize Git here** can create a repository in that folder. |
+| `--root <path>` | A workspace folder in which Repo Workbench looks for repositories. If a complete scan finds none, **Initialize Git here** can create a repository in that folder. For incomplete discovery, use an explicit repository or a narrower workspace folder. |
 
 Use one option per launch. The [project website](https://jeettiwari2107.github.io/repo-workbench/) introduces the project. The Git workspace opens at the local address printed by your terminal.
 
@@ -46,6 +46,10 @@ Use one option per launch. The [project website](https://jeettiwari2107.github.i
 3. Choose **Review staged files**. Check the selection, enter a commit message, and commit. If the Git index changes after the review, review the staged files again.
 4. Use **History** to find commits. Use the branch controls to create or switch branches.
 5. For a configured Git remote, check the displayed destination before fetching, pulling, or pushing. The app uses your Git identity and remote authentication. Pull requires a fast-forward, and push uses Git's normal non-force behavior.
+
+The Changes list shows 100 paths per page and keeps checked files selected across pages. If status reaches its working-tree limit (16,000 changes, 4 MiB of Git output, or the command deadline), Git writes pause. You can still inspect the branch and, when available, the staged list and diffs. Reduce the changes or use native Git and refresh the workspace.
+
+Select an untracked file in **Changes** to open a read-only preview once the repository is trusted. From the initial selection, choose **Preview text**. The preview supports UTF-8 text up to 512 KiB and displays text without running or formatting it. Reload explicitly to read a newer version. Previewing leaves the file, Git index and history alone. Use your editor for files outside the limit, unsupported formats or private paths.
 
 Keep editing large and binary files in your usual editor. The app limits each diff preview to 512 KiB. You can still use status and staging when a diff exceeds the preview limit. Remote hosting limits and Git LFS workflows are managed through your own Git setup.
 
@@ -92,7 +96,7 @@ npm run build
 npm run verify
 ```
 
-`npm run verify` writes a sanitized report to `artifacts/verification.json`. Use `npm run verify -- --audit` to check npm advisories with registry access, or `npm run benchmark` for a bounded synthetic workload. The optional 288 MiB backup fixture runs with `REPO_WORKBENCH_LARGE_FILE_TEST=1` and `node --test backend/test/s3-large-file.test.js`. Allow at least 1 GiB of temporary disk space for that fixture.
+`npm run verify` writes a sanitized report to `artifacts/verification.json`. Use `npm run verify -- --audit` to check npm advisories with registry access, or `npm run benchmark` for a bounded synthetic workload. Add `-- --large-dirty` to also measure a 5,700-change fixture. The optional 288 MiB backup fixture runs with `REPO_WORKBENCH_LARGE_FILE_TEST=1` and `node --test backend/test/s3-large-file.test.js`. Allow at least 1 GiB of temporary disk space for that fixture.
 
 See [Contributing](CONTRIBUTING.md), the [code of conduct](CODE_OF_CONDUCT.md), and the [project index](projects/README.md). To report a vulnerability privately, follow [SECURITY.md](SECURITY.md).
 

@@ -18,6 +18,8 @@ Trust is held in memory for the active server session and scoped to repository i
 
 Status refreshes are advisory snapshots of the working tree. The server checks repository identity and trust before returning a status result. Concurrent writes or invalidated reads can produce a conflict instead of returning stale data. The interface pauses writes when status is stale and offers another read. A connection retry does not replay an interrupted mutation.
 
+Untracked text preview uses a token-protected local request tied to the active repository and branch. The server checks a fresh full status and rechecks the selected path's eligibility before releasing bytes. It opens one regular file read-only, validates the handle and path before and after the bounded read, and rejects links, private paths and unsupported text. A trust change or app mutation invalidates an in-flight preview. The frontend renders the UTF-8 result as text and discards it when the selection or scope changes.
+
 ## Optional backup flow
 
 The browser sends user-selected relative paths to the loopback API. The backend reads files and accesses the bucket through the AWS SDK. The browser receives configuration status and preview or manifest information. Bucket credentials and provider tokens remain with the local process.

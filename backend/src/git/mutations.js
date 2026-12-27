@@ -1,10 +1,10 @@
-import { runGit } from './git-runner.js';
+import { gitPathLengthMessage, runGit } from './git-runner.js';
 import { resolveGitPath } from '../workspace/paths.js';
 import { getBranches, getRemotes, getStagedRevision, getStatus } from './repository.js';
 import { lstat, open } from 'node:fs/promises';
 import { constants } from 'node:fs';
 import path from 'node:path';
-import { isPrivatePath } from '../workspace/file-policy.js';
+import { containsKnownCredential, isPrivatePath } from '../workspace/file-policy.js';
 
 const remoteNamePattern = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const branchPattern = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$/;
@@ -17,6 +17,8 @@ function ensureNotSensitive(filePath) {
 
 function remoteFailure(result, label) {
   if (result.timedOut) return `Git ${label} timed out. Check the remote and retry.`;
+  const pathLength = gitPathLengthMessage(result.stderr);
+  if (pathLength) return pathLength;
   const stderr = result.stderr.toLowerCase();
   if (stderr.includes('terminal prompts disabled') || stderr.includes('could not read username') || stderr.includes('authentication failed')) {
     return 'Git needs credentials. Configure Git Credential Manager or an SSH key in your normal Git setup, then retry.';
@@ -29,10 +31,8 @@ function remoteFailure(result, label) {
 async function execute(repoPath, args, label, remote = false) {
   const result = await runGit(repoPath, args, { timeoutMs: remote ? 60_000 : 10_000, outputLimit: 256 * 1024 });
   if (result.exitCode !== 0 || result.truncated) {
-    const sandboxTransportBlocked = /NtCreateDirectoryObject/i.test(result.stderr);
     throw Object.assign(new Error(result.truncated ? `Git ${label} output was too large.` : remoteFailure(result, label)), {
       status: result.timedOut ? 504 : 400,
-      ...(sandboxTransportBlocked ? { code: 'WINDOWS_SANDBOX_LOCAL_TRANSPORT_BLOCKED' } : {}),
     });
   }
   return result.stdout;
@@ -45,16 +45,14 @@ async function normalizedPaths(repoPath, paths) {
   return Promise.all(paths.map((filePath) => resolveGitPath(repoPath, filePath)));
 }
 
-const detectedSecret = /-----BEGIN (?:[A-Z]+ )?PRIVATE KEY-----|\b(?:AKIA|ASIA)[A-Z0-9]{16}\b|\bgh[pousr]_[A-Za-z0-9]{36,}\b/;
-
 export async function stagePaths(repoPath, paths) {
   const specs = await normalizedPaths(repoPath, paths);
-  const status = await getStatus(repoPath);
-  const candidates = new Set(status.files.map((file) => file.path));
+  const current = await getStatus(repoPath);
+  const candidates = new Set(current.files.filter(file => file.unstaged || file.untracked || file.conflicted).map(file => file.path));
   for (const spec of specs) {
     const relative = spec.slice(':(literal)'.length);
     ensureNotSensitive(relative);
-    if (!candidates.has(relative)) throw new Error('Select an individual changed file from the working tree.');
+    if (!candidates.has(relative)) throw Object.assign(new Error('A selected file no longer has an unstaged change. Refresh and review your selection.'), { status: 409 });
     const absolute = path.join(repoPath, relative);
     const entry = await lstat(absolute).catch((error) => { if (error.code !== 'ENOENT') throw error; });
     if (entry?.isDirectory() || (entry && !entry.isFile() && !entry.isSymbolicLink())) throw new Error('Select an individual file, not a directory or special file.');
@@ -64,7 +62,7 @@ export async function stagePaths(repoPath, paths) {
       // A bounded heuristic protects common token formats without logging file content.
       const sample = Buffer.alloc(64 * 1024);
       const { bytesRead } = await handle.read(sample, 0, sample.length, 0);
-      if (detectedSecret.test(sample.toString('utf8', 0, bytesRead))) throw new Error('This file appears to contain a credential. Review it in your editor before staging.');
+      if (containsKnownCredential(sample.toString('utf8', 0, bytesRead))) throw new Error('This file appears to contain a credential. Review it in your editor before staging.');
     } finally {
       await handle.close();
     }
@@ -75,10 +73,19 @@ export async function stagePaths(repoPath, paths) {
 export async function unstagePaths(repoPath, paths) {
   const specs = await normalizedPaths(repoPath, paths);
   const status = await getStatus(repoPath);
-  const staged = new Set(status.files.filter((file) => file.staged).flatMap((file) => [file.path, file.previousPath]));
-  if (specs.some((entry) => !staged.has(entry.slice(':(literal)'.length)))) throw new Error('Select an individual staged file.');
+  const staged = new Map(status.files.filter(file => file.staged).map(file => [file.path, file]));
+  const renameSources = new Map([...staged.values()].filter(file => file.index === 'R' && file.previousPath)
+    .map(file => [file.previousPath, file]));
+  const selected = specs.map(spec => {
+    const file = spec.slice(':(literal)'.length);
+    return staged.get(file) ?? renameSources.get(file);
+  });
+  if (selected.some(file => !file)) throw Object.assign(new Error('A selected file is no longer staged. Refresh and review your selection.'), { status: 409 });
+  const pathsToReset = [...new Set(selected.flatMap(file => file.index === 'R' && file.previousPath
+    ? [file.path, file.previousPath] : [file.path]))];
+  const selectedSpecs = await Promise.all(pathsToReset.map(file => resolveGitPath(repoPath, file)));
   const args = status.unborn ? ['rm', '--cached', '--force', '--quiet'] : ['reset', '--quiet'];
-  await execute(repoPath, [...args, '--', ...specs], 'unstage');
+  await execute(repoPath, [...args, '--', ...selectedSpecs], 'unstage');
 }
 
 export async function commitChanges(repoPath, message, expectedRevision) {

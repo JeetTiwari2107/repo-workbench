@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { bootstrapSession, get, isConnectionError, post } from './lib/api.js';
+import { api, bootstrapSession, get, isConnectionError, post } from './lib/api.js';
+import { UntrackedPreview } from './UntrackedPreview.jsx';
 
 function errorText(error) {
   return error?.message || 'The local operation failed.';
@@ -24,8 +25,12 @@ function formatBytes(value) {
 function App() {
   const [session, setSession] = useState(null);
   const [repositories, setRepositories] = useState([]);
+  const [discoveryIncomplete, setDiscoveryIncomplete] = useState(false);
   const [repo, setRepo] = useState(null);
   const [status, setStatus] = useState(null);
+  const statusRef = useRef(null);
+  const fileList = useRef(null);
+  const [loadingChangesPage, setLoadingChangesPage] = useState(false);
   const [branches, setBranches] = useState([]);
   const [remotes, setRemotes] = useState([]);
   const [history, setHistory] = useState([]);
@@ -35,12 +40,15 @@ function App() {
   const [historyState, setHistoryState] = useState('Loading history…');
   const [remoteName, setRemoteName] = useState('');
   const [repoSearch, setRepoSearch] = useState('');
-  const [diffKind, setDiffKind] = useState(null);
+  const [diffChoice, setDiffChoice] = useState(null);
   const [checkedFiles, setCheckedFiles] = useState([]);
+  const checkedRef = useRef([]);
   const [activeTab, setActiveTab] = useState('changes');
   const [selectedFile, setSelectedFile] = useState(null);
   const [diff, setDiff] = useState('');
   const [diffLoading, setDiffLoading] = useState(false);
+  const [previewRequest, setPreviewRequest] = useState(null);
+  const [previewResult, setPreviewResult] = useState(null);
   const [commitMessage, setCommitMessage] = useState('');
   const [commitPreview, setCommitPreview] = useState(null);
   const drafts = useRef(new Map());
@@ -84,9 +92,15 @@ function App() {
 
   const selectedRepository = useMemo(() => repositories.find((item) => item.id === repo), [repositories, repo]);
 
-  const refresh = useCallback(async (quiet = false, force = false) => {
-    if (repo === null || (quiet && (operation.current || document.hidden || Date.now() < retryAt.current))) return;
-    if (refreshRequest.current && !force) return;
+  const updateCheckedFiles = useCallback((files) => {
+    checkedRef.current = files;
+    setCheckedFiles(files);
+  }, []);
+
+  const refresh = useCallback(async (quiet = false, force = false, page) => {
+    if (repo === null || (quiet && page === undefined && (operation.current || document.hidden || Date.now() < retryAt.current))) return;
+    if (refreshRequest.current && !force && page === undefined) return;
+    if (page !== undefined) setLoadingChangesPage(true);
     refreshRequest.current?.abort();
     const controller = new AbortController();
     refreshRequest.current = controller;
@@ -109,16 +123,32 @@ function App() {
     }
     try {
       if (connectionInterrupted.current) await bootstrapSession(controller.signal);
-      const nextStatus = await get(`/api/workspace/status${query}${force ? '&fresh=1' : ''}`, options);
+      const previous = statusRef.current;
+      const selected = checkedRef.current.map(file => file.path);
+      const statusPath = `/api/workspace/status${query}&page=${page ?? previous?.page ?? 0}${force ? '&fresh=1' : ''}`;
+      const nextStatus = selected.length
+        ? await get(statusPath, { ...options, method: 'POST', body: JSON.stringify({ selected }) })
+        : await get(statusPath, options);
       if (controller.signal.aborted) return;
+      const changedScope = previous && (previous.repositoryVersion !== nextStatus.repositoryVersion || previous.branch !== nextStatus.branch);
+      statusRef.current = nextStatus;
       setStatus(nextStatus);
-      setCheckedFiles((paths) => paths.filter((item) => nextStatus.files.some((file) => file.path === item)));
+      if (changedScope || nextStatus.worktreeState !== 'complete') {
+        updateCheckedFiles([]);
+        setCommitPreview(null);
+        setDiffChoice(null);
+      } else if (checkedRef.current.length) {
+        const requested = new Set(selected);
+        const latest = new Map([...nextStatus.selectedFiles, ...nextStatus.files].map(file => [file.path, file]));
+        updateCheckedFiles(checkedRef.current.flatMap(file => latest.get(file.path) ?? (requested.has(file.path) ? [] : file)));
+      }
       setLastRefresh(new Date());
       connectionInterrupted.current = false;
       setStatusOffline(false);
       setStale('');
-      if (force) setDiffVersion((version) => version + 1);
-      setSelectedFile((current) => current && nextStatus.files.some((item) => item.path === current) ? current : nextStatus.files[0]?.path || null);
+      if (force || changedScope) setDiffVersion((version) => version + 1);
+      setSelectedFile((current) => !changedScope && current && nextStatus.files.some((item) => item.path === current)
+        ? current : nextStatus.files[0]?.path ?? null);
     } catch (failure) {
       if (controller.signal.aborted) return;
       retryAt.current = Date.now() + Math.max(5, failure.retryAfter || 0) * 1000;
@@ -126,9 +156,12 @@ function App() {
       setStatusOffline(isConnectionError(failure));
       setStale(errorText(failure));
     } finally {
-      if (refreshRequest.current === controller) refreshRequest.current = null;
+      if (refreshRequest.current === controller) {
+        refreshRequest.current = null;
+        setLoadingChangesPage(false);
+      }
     }
-  }, [repo]);
+  }, [repo, updateCheckedFiles]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -143,6 +176,7 @@ function App() {
         setStale('');
         setSession(initialSession);
         setRepositories(workspace.repositories);
+        setDiscoveryIncomplete(workspace.incomplete);
         if (workspace.repositories.length) setRepo(workspace.repositories[0].id);
       } catch (failure) {
         if (!controller.signal.aborted) setStartupError(failure);
@@ -174,8 +208,57 @@ function App() {
     };
   }, [repo, refresh]);
 
+  useEffect(() => {
+    if (fileList.current) fileList.current.scrollTop = 0;
+  }, [repo, status?.page]);
+
   const selectedChange = status?.files.find((file) => file.path === selectedFile);
   const selectedChangeKind = selectedChange ? `${selectedChange.index}${selectedChange.worktree}` : '';
+  const repositoryVersion = status?.repositoryVersion;
+  const previewScope = activeTab === 'changes' && status?.trusted && status.worktreeState === 'complete'
+    && !busy && !stale && !statusOffline && !loadingChangesPage
+    ? JSON.stringify([repo, repositoryVersion, status.branch]) : null;
+  const untrackedFile = selectedChange?.untracked && !selectedChange.staged;
+  const previewKey = previewScope && untrackedFile ? JSON.stringify([previewScope, selectedFile]) : null;
+  const previewRequested = Boolean(previewRequest && previewRequest.key === previewKey);
+  const currentPreview = previewRequested && previewResult?.request === previewRequest ? previewResult : null;
+
+  function requestUntrackedPreview(file) {
+    if (!previewScope || !file?.untracked || file.staged) {
+      setPreviewRequest(null);
+      return;
+    }
+    setPreviewRequest({
+      key: JSON.stringify([previewScope, file.path]),
+      params: { repo, path: file.path, expectedRepository: repositoryVersion, expectedBranch: status.branch },
+    });
+  }
+
+  useEffect(() => {
+    const disconnect = () => setPreviewRequest(null);
+    window.addEventListener('offline', disconnect);
+    return () => window.removeEventListener('offline', disconnect);
+  }, []);
+
+  useEffect(() => {
+    setPreviewResult(null);
+    if (!previewRequest) return undefined;
+    if (previewRequest.key !== previewKey) {
+      setPreviewRequest(null);
+      return undefined;
+    }
+    const controller = new AbortController();
+    api('/api/workspace/untracked-preview', {
+      method: 'POST', body: JSON.stringify(previewRequest.params), signal: controller.signal,
+    }).then(data => {
+      if (!controller.signal.aborted) setPreviewResult({ request: previewRequest, data });
+    }).catch(error => {
+      if (!controller.signal.aborted) setPreviewResult({ request: previewRequest, error: errorText(error) });
+    });
+    return () => controller.abort();
+  }, [previewRequest, previewKey]);
+  const diffKind = diffChoice?.path === selectedFile ? diffChoice.kind : null;
+  const showStagedDiff = Boolean(selectedChange?.staged && (!selectedChange.unstaged || diffKind === 'staged'));
   useEffect(() => {
     setDiff('');
     setDiffLoading(false);
@@ -183,14 +266,14 @@ function App() {
     if (activeTab !== 'changes' || !selectedFile || !selectedChangeKind || selectedChangeKind === '??' || repo === null) return undefined;
     const controller = new AbortController();
     setDiffLoading(true);
-    const staged = diffKind === 'staged' || (diffKind === null && selectedChangeKind[1] === ' ');
-    const query = new URLSearchParams({ repo, path: selectedFile, staged: staged ? 'true' : 'false' });
+    const query = new URLSearchParams({ repo, path: selectedFile, staged: showStagedDiff ? 'true' : 'false',
+      expectedRepository: repositoryVersion });
     get(`/api/workspace/diff?${query}`, { signal: controller.signal })
       .then((payload) => { if (!controller.signal.aborted) setDiff(payload.diff); })
       .catch((failure) => { if (!controller.signal.aborted) setDiffError(errorText(failure)); })
       .finally(() => { if (!controller.signal.aborted) setDiffLoading(false); });
     return () => controller.abort();
-  }, [selectedFile, repo, selectedChangeKind, diffKind, activeTab, diffVersion]);
+  }, [selectedFile, repo, selectedChangeKind, showStagedDiff, activeTab, diffVersion, repositoryVersion]);
 
   useEffect(() => {
     if (activeTab !== 'changes' || !selectedFile || !selectedChangeKind || selectedChangeKind === '??') return undefined;
@@ -290,9 +373,11 @@ function App() {
     retryAt.current = 0;
     drafts.current.set(repo, { commitMessage, branchName });
     const draft = drafts.current.get(id);
+    statusRef.current = null;
+    setLoadingChangesPage(false);
     setRepo(id); setStatus(null); setBranches([]); setRemotes([]); setHistory([]); setNextHistory(null);
     setHistorySearch(''); setHistoryOffset(0); setHistoryState('Loading history…'); setRemoteName('');
-    setSelectedFile(null); setCheckedFiles([]); setDiff(''); setDiffKind(null); setCommitPreview(null); setCommitMessage(draft?.commitMessage || ''); setBranchName(draft?.branchName || '');
+    setSelectedFile(null); setPreviewRequest(null); updateCheckedFiles([]); setDiff(''); setDiffChoice(null); setCommitPreview(null); setCommitMessage(draft?.commitMessage || ''); setBranchName(draft?.branchName || '');
     setBackupConfig(null); setBackupManifest([]); setBackupPathInput(''); setBackupPaths([]); setBackupPreview(null);
     setBackupProgress(null); setVersions([]); setNextVersion(null); setRestoreSelection('');
     setRestorePaths([]); setRestorePreview(null); setOverwritePaths([]);
@@ -328,13 +413,14 @@ function App() {
   async function perform(path, body, successMessage) {
     if (!beginOperation()) return false;
     try {
-      await post(path, { repo, expectedBranch: status?.branch, ...body });
+      await post(path, { repo, expectedBranch: status?.branch, expectedRepository: repositoryVersion, ...body });
       setNotice(successMessage);
       setHistoryVersion((version) => version + 1);
       await refresh(false, true);
       return true;
     } catch (failure) {
       operationFailure(failure, errorText(failure), true);
+      if (failure.status === 409) await refresh(false, true);
       return false;
     } finally {
       endOperation();
@@ -347,10 +433,21 @@ function App() {
       await post('/api/workspace/init', {});
       const workspace = await get('/api/workspace');
       setRepositories(workspace.repositories);
+      setDiscoveryIncomplete(workspace.incomplete);
       setRepo(workspace.repositories[0]?.id ?? null);
       setNotice('Git repository initialized in the selected folder.');
     } catch (failure) {
       operationFailure(failure, errorText(failure), true);
+      if (failure.status === 409) {
+        try {
+          const workspace = await get('/api/workspace');
+          setRepositories(workspace.repositories);
+          setDiscoveryIncomplete(workspace.incomplete);
+          setRepo(workspace.repositories[0]?.id ?? null);
+        } catch {
+          setDiscoveryIncomplete(true);
+        }
+      }
     } finally {
       endOperation();
     }
@@ -457,16 +554,24 @@ function App() {
     finally { setRetrying(false); }
   }
 
-  const stagedFiles = status?.files.filter((file) => file.staged) || [];
-  const unstagedFiles = status?.files.filter((file) => file.unstaged || file.untracked) || [];
+  const totalFiles = status?.totalFiles;
   const currentBranch = status?.branch || 'Detached HEAD';
   const writesPaused = busy || Boolean(stale);
-  const readOnly = writesPaused || !status?.trusted;
+  const readOnly = writesPaused || loadingChangesPage || status?.worktreeState !== 'complete';
   const selectedRemote = remotes.find((item) => item.name === remoteName);
   const canPull = Boolean(selectedRemote && status?.upstream?.startsWith(`${remoteName}/`));
-  const selectedPaths = checkedFiles;
-  const stageSelection = unstagedFiles.filter((file) => selectedPaths.includes(file.path)).map((file) => file.path);
-  const unstageSelection = [...new Set(stagedFiles.filter((file) => selectedPaths.includes(file.path)).flatMap((file) => [file.path, file.previousPath].filter(Boolean)))];
+  const selectedPaths = new Set(checkedFiles.map(file => file.path));
+  const stageSelection = checkedFiles.filter(file => file.unstaged || file.untracked || file.conflicted).map(file => file.path);
+  const unstageSelection = checkedFiles.filter(file => file.staged).map(file => file.path);
+
+  function toggleFile(file, checked) {
+    const next = checked ? [...checkedRef.current, file] : checkedRef.current.filter(item => item.path !== file.path);
+    if (checked && new TextEncoder().encode(JSON.stringify(next.map(item => item.path))).length > 48 * 1024) {
+      setError('The selected paths are too long to submit together. Select fewer files.');
+      return;
+    }
+    updateCheckedFiles(next);
+  }
   const repoFilter = repoSearch.trim().toLowerCase();
   const visibleRepos = repositories.filter((item) => item.id === repo || `${item.name} ${item.path}`.toLowerCase().includes(repoFilter));
 
@@ -496,11 +601,15 @@ function App() {
         </section>
       )}
       {stale && !statusOffline && <div className="banner error" role="status">Working tree may be out of date. {stale}</div>}
+      {status?.statusMessage && <div className="banner error" role="status">{status.statusMessage}</div>}
       {panelError && <div className="banner error" role="status">{panelError}</div>}
       {notice && !error && <div className="banner success" role="status">{notice}</div>}
 
       {!session && !startupError && <div className="loading-card" role="status">Connecting to the local workspace…</div>}
-      {session && repositories.length === 0 && <section className="empty-workspace"><div className="empty-icon">⌘</div><h2>No Git repository found</h2><p>Create a Git repository in this selected folder to begin. Existing files stay in place.</p><button className="button primary" onClick={initializeRepository} disabled={writesPaused || session.workspace.mode !== 'root'}>Initialize Git here</button>{session.workspace.mode === 'repo' && <p className="hint">This launch mode expects an existing repository. Restart with <code>--root &lt;directory&gt;</code> to initialize an empty folder.</p>}</section>}
+      {discoveryIncomplete && repositories.length > 0 && <p role="status" className="banner">Repository discovery is incomplete. Open a specific repository with <code>--repo</code>, or use a narrower workspace folder.</p>}
+      {session && repositories.length === 0 && (discoveryIncomplete
+        ? <section className="empty-workspace"><h2>Repository discovery incomplete</h2><p>Some folders could not be inspected within the workspace scan limits. Open a specific repository with <code>--repo</code>, or use a narrower workspace folder.</p></section>
+        : <section className="empty-workspace"><div className="empty-icon">⌘</div><h2>No Git repository found</h2><p>Create a Git repository in this selected folder to begin. Existing files stay in place.</p><button className="button primary" onClick={initializeRepository} disabled={writesPaused || session.workspace.mode !== 'root'}>Initialize Git here</button>{session.workspace.mode === 'repo' && <p className="hint">This launch mode expects an existing repository. Restart with <code>--root &lt;directory&gt;</code> to initialize an empty folder.</p>}</section>)}
 
       {selectedRepository && <>
         <section className="toolbar panel">
@@ -512,27 +621,40 @@ function App() {
         </section>
         {status && !status.trusted && <section className="banner" aria-label="Repository trust"><p>History and branches are available for inspection. Working tree changes and Git writes require trust because repository hooks and filters can run local programs.</p><button className="button subtle" disabled={writesPaused} onClick={() => perform('/api/workspace/trust', { trusted: true }, 'Repository trusted for this server session.')}>Trust repository for Git writes</button></section>}
 
-        <nav className="tabs" aria-label="Workspace sections"><button className={activeTab === 'changes' ? 'active' : ''} aria-pressed={activeTab === 'changes'} onClick={() => setActiveTab('changes')}>Changes <span>{status?.files.length || 0}</span></button><button className={activeTab === 'history' ? 'active' : ''} aria-pressed={activeTab === 'history'} onClick={() => setActiveTab('history')}>History</button><button className={activeTab === 'backup' ? 'active' : ''} aria-pressed={activeTab === 'backup'} onClick={() => setActiveTab('backup')}>S3 backup</button></nav>
+        <nav className="tabs" aria-label="Workspace sections"><button className={activeTab === 'changes' ? 'active' : ''} aria-pressed={activeTab === 'changes'} onClick={() => setActiveTab('changes')}>Changes{totalFiles != null && <> <span>{totalFiles}</span></>}</button><button className={activeTab === 'history' ? 'active' : ''} aria-pressed={activeTab === 'history'} onClick={() => setActiveTab('history')}>History</button><button className={activeTab === 'backup' ? 'active' : ''} aria-pressed={activeTab === 'backup'} onClick={() => setActiveTab('backup')}>S3 backup</button></nav>
 
         {activeTab === 'changes' && <section className="change-layout">
           <aside className="file-panel panel">
-            <div className="panel-heading working-tree-heading"><div><h2>Working tree</h2><span>{status ? `${status.files.length} changed files` : 'Loading changes…'}</span></div><button className="icon-button" title="Refresh" onClick={() => refresh(false, true)} disabled={busy} aria-label="Refresh status">↻</button></div>
-            <div className="file-list">
-              {status?.files.slice(0, 500).map((file) => <div className="file-row" key={file.path}><input type="checkbox" aria-label={`Select ${file.path}`} checked={checkedFiles.includes(file.path)} disabled={busy || (!checkedFiles.includes(file.path) && checkedFiles.length >= 50)} onChange={(event) => setCheckedFiles((paths) => event.target.checked ? [...paths, file.path] : paths.filter((item) => item !== file.path))} /><button className={`file-item ${selectedFile === file.path ? 'selected' : ''}`} onClick={() => { setSelectedFile(file.path); setDiffKind(null); }}><span className={`file-status ${file.conflicted ? 'conflict' : file.untracked ? 'new' : file.staged ? 'staged' : ''}`}>{file.conflicted ? '!' : file.untracked ? 'U' : file.staged ? 'S' : 'M'}</span><span className="file-name" title={file.path}>{file.path}</span><span className="file-kind">{fileState(file)}</span></button></div>)}
-              {status?.files.length > 500 && <p className="hint">Showing the first 500 changes. Use your editor or Git CLI for the rest.</p>}
-              {status && status.files.length === 0 && <div className="file-empty"><strong>{status.trusted ? 'Working tree clean' : 'Working tree inspection needs trust'}</strong></div>}
+            <div className="panel-heading working-tree-heading"><div><h2>Working tree</h2><span>{totalFiles != null ? `${totalFiles} changed ${totalFiles === 1 ? 'file' : 'files'}` : status ? 'Change count unavailable' : 'Loading changes…'}</span></div><button className="icon-button" title="Refresh" onClick={() => refresh(false, true)} disabled={busy} aria-label="Refresh status">↻</button></div>
+            <div className="file-list" ref={fileList} aria-busy={loadingChangesPage}>
+              {status?.files.map((file) => <div className="file-row" key={file.path}><input type="checkbox" aria-label={`Select ${file.path}`} checked={selectedPaths.has(file.path)} disabled={readOnly || (!selectedPaths.has(file.path) && checkedFiles.length >= 50)} onChange={(event) => toggleFile(file, event.target.checked)} /><button className={`file-item ${selectedFile === file.path ? 'selected' : ''}`} onClick={() => { setSelectedFile(file.path); setDiffChoice(null); requestUntrackedPreview(file); }}><span className={`file-status ${file.conflicted ? 'conflict' : file.untracked ? 'new' : file.staged ? 'staged' : ''}`}>{file.conflicted ? '!' : file.untracked ? 'U' : file.staged ? 'S' : 'M'}</span><span className="file-name" title={file.path}>{file.path}</span><span className="file-kind">{fileState(file)}</span></button></div>)}
+              {status && status.files.length === 0 && <div className="file-empty"><strong>{
+                status.worktreeState === 'complete' ? 'Working tree clean' : status.worktreeState === 'untrusted'
+                  ? 'Working tree inspection needs trust' : status.worktreeState === 'staged-only' ? 'No staged changes' : 'Staged changes unavailable'
+              }</strong></div>}
             </div>
+            {status?.pages > 1 && <nav className="changes-pages" aria-label="Changed file pages">
+              <button className="button subtle" disabled={busy || status.page === 0}
+                onClick={() => refresh(true, false, status.page - 1)}>Previous files</button>
+              <select aria-label="Changes page" value={status.page} disabled={busy}
+                onChange={event => refresh(true, false, Number(event.target.value))}>
+                {Array.from({ length: status.pages }, (_, page) => <option key={page} value={page}>{page + 1} of {status.pages}</option>)}
+              </select>
+              <button className="button subtle" disabled={busy || status.page + 1 === status.pages}
+                onClick={() => refresh(true, false, status.page + 1)}>Next files</button>
+            </nav>}
             <div className="stage-controls">
-              <div className="group-title"><span>Unstaged changes</span><span>{unstagedFiles.length}</span></div>
+              {checkedFiles.length > 0 && <p className="hint change-selection" role="status">{checkedFiles.length} selected across all pages</p>}
+              <div className="group-title"><span>Unstaged changes</span><span>{status?.unstagedCount ?? 'Unavailable'}</span></div>
               <button className="button subtle full" disabled={!stageSelection.length || readOnly} onClick={() => perform('/api/workspace/stage', { paths: stageSelection }, 'Selected files staged.')}>Stage selected</button>
-              <div className="group-title staged-title"><span>Staged changes</span><span>{stagedFiles.length}</span></div>
+              <div className="group-title staged-title"><span>Staged changes</span><span>{status?.stagedCount ?? 'Unavailable'}</span></div>
               <button className="button subtle full" disabled={!unstageSelection.length || readOnly} onClick={() => perform('/api/workspace/unstage', { paths: unstageSelection }, 'Selected files unstaged.')}>Unstage selected</button>
               <form className="commit-form" onSubmit={async (event) => { event.preventDefault(); if (!commitPreview || operation.current) return; if (await perform('/api/workspace/commit', { message: commitMessage, revision: commitPreview.revision }, 'Commit created.')) setCommitMessage(''); setCommitPreview(null); }}>
                 <label htmlFor="commit-message">Commit message</label><input id="commit-message" value={commitMessage} onChange={(event) => setCommitMessage(event.target.value)} placeholder="Describe your changes" maxLength={4000} disabled={busy} />
-                <button className="button subtle" type="button" disabled={readOnly || !stagedFiles.length} onClick={async () => {
+                <button className="button subtle" type="button" disabled={readOnly || !status?.stagedCount} onClick={async () => {
                   if (!beginOperation()) return;
                   setCommitPreview(null);
-                  try { setCommitPreview(await get(`/api/workspace/commit-preview?repo=${encodeURIComponent(repo)}`)); }
+                  try { setCommitPreview(await get(`/api/workspace/commit-preview?${new URLSearchParams({ repo, expectedRepository: repositoryVersion })}`)); }
                   catch (failure) { setError(errorText(failure)); }
                   finally { endOperation(); }
                 }}>Review staged files</button>
@@ -542,9 +664,13 @@ function App() {
             </div>
           </aside>
           <section className="diff-panel panel">
-            <div className="panel-heading diff-heading"><div><strong>{selectedFile || 'Diff preview'}</strong><span>{selectedFile ? `${status?.files.find((file) => file.path === selectedFile) ? fileState(status.files.find((file) => file.path === selectedFile)) : ''} · ${status?.branch || 'detached'}` : 'Select a changed file'}</span></div></div>
-            {selectedChange?.staged && selectedChange.unstaged && <div className="diff-switch"><button className="button subtle" aria-pressed={diffKind === 'staged'} onClick={() => setDiffKind('staged')}>Staged diff</button><button className="button subtle" aria-pressed={diffKind !== 'staged'} onClick={() => setDiffKind('unstaged')}>Unstaged diff</button></div>}
-            <div className="diff-content">{diffError ? <p role="status" className="hint">{diffError}</p> : diffLoading ? <div className="center-muted">Loading diff…</div> : !selectedFile ? <div className="center-muted">Choose a file to inspect its diff.</div> : status?.files.find((file) => file.path === selectedFile)?.untracked && !status?.files.find((file) => file.path === selectedFile)?.staged ? <div className="center-muted">Stage this untracked file to review its content before committing.</div> : diff ? <pre className="diff-code">{diff.split('\n').map((line, index) => <span className={line.startsWith('+') && !line.startsWith('+++') ? 'diff-add' : line.startsWith('-') && !line.startsWith('---') ? 'diff-remove' : line.startsWith('@@') ? 'diff-hunk' : ''} key={index}>{line}{'\n'}</span>)}</pre> : <div className="center-muted">No text diff is available for this file.</div>}</div>
+            <div className="panel-heading diff-heading"><div><strong>{selectedFile || 'Diff preview'}</strong><span>{selectedFile ? `${selectedChange ? fileState(selectedChange) : ''} · ${status?.branch || 'detached'}` : 'Select a changed file'}</span></div></div>
+            {selectedChange?.staged && selectedChange.unstaged && <div className="diff-switch"><button className="button subtle" aria-pressed={diffKind === 'staged'} onClick={() => setDiffChoice({ path: selectedFile, kind: 'staged' })}>Staged diff</button><button className="button subtle" aria-pressed={diffKind !== 'staged'} onClick={() => setDiffChoice({ path: selectedFile, kind: 'unstaged' })}>Unstaged diff</button></div>}
+            <div className="diff-content">{diffError ? <p role="status" className="hint">{diffError}</p> : diffLoading ? <div className="center-muted">Loading diff…</div> : !selectedFile ? <div className="center-muted">Choose a file to inspect its diff.</div> : untrackedFile ? (
+              <UntrackedPreview available={Boolean(previewKey)} requested={previewRequested} result={currentPreview}
+                onPreview={() => requestUntrackedPreview(selectedChange)} onClose={() => setPreviewRequest(null)}
+                formatBytes={formatBytes} />
+            ) : diff ? <pre className="diff-code">{diff.split('\n').map((line, index) => <span className={line.startsWith('+') && !line.startsWith('+++') ? 'diff-add' : line.startsWith('-') && !line.startsWith('---') ? 'diff-remove' : line.startsWith('@@') ? 'diff-hunk' : ''} key={index}>{line}{'\n'}</span>)}</pre> : <div className="center-muted">No text diff is available for this file.</div>}</div>
           </section>
         </section>}
 
@@ -584,7 +710,7 @@ function App() {
           <p className="hint s3-footnote">Restores are streamed to temporary files, checked against the manifest SHA-256, then written into this repository. Changed files require individual confirmation.</p>
         </section>}
 
-        <footer className="workspace-footer"><span>{lastRefresh ? `Working tree refreshed at ${lastRefresh.toLocaleTimeString()}` : 'Waiting for working tree status'}</span><span>{stale ? 'Git writes paused until refresh' : status?.trusted ? 'Git writes enabled' : 'Read-only Git inspection'}</span></footer>
+        <footer className="workspace-footer"><span>{lastRefresh ? `Working tree refreshed at ${lastRefresh.toLocaleTimeString()}` : 'Waiting for working tree status'}</span><span>{stale ? 'Git writes paused until refresh' : status?.worktreeState === 'complete' ? 'Git writes enabled' : 'Read-only Git inspection'}</span></footer>
       </>}
     </main>
   </div>;

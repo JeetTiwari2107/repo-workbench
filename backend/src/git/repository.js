@@ -1,9 +1,14 @@
 import { createHash } from 'node:crypto';
-import { runGit } from './git-runner.js';
+import { gitPathLengthMessage, runGit } from './git-runner.js';
 import { resolveGitPath } from '../workspace/paths.js';
+
+const maximumStatusFiles = 16_000;
+const worktreeOutputLimit = 4 * 1024 * 1024;
 
 function failureMessage(result, label) {
   if (result.timedOut) return `Git ${label} timed out. Check the repository or remote and try again.`;
+  const pathLength = gitPathLengthMessage(result.stderr);
+  if (pathLength) return pathLength;
   const detail = result.stderr.toLowerCase();
   if (detail.includes('terminal prompts disabled') || detail.includes('could not read username') || detail.includes('authentication failed')) {
     return 'Git needs credentials. Configure Git Credential Manager or an SSH key in your normal Git setup, then retry.';
@@ -41,6 +46,9 @@ function parseStatus(output) {
     const filename = entry.slice(3);
     const renamed = indexStatus === 'R' || indexStatus === 'C' || worktreeStatus === 'R' || worktreeStatus === 'C';
     const previousPath = renamed ? records[++index] || null : null;
+    if (files.length >= maximumStatusFiles) {
+      throw Object.assign(new Error('Git status exceeded the 16,000-change limit.'), { status: 413 });
+    }
     files.push({
       path: filename,
       previousPath,
@@ -55,15 +63,54 @@ function parseStatus(output) {
   return { branch, unborn: branchDetail.startsWith('No commits yet on '), upstream: upstreamMatch?.[1] || null, ahead, behind, files };
 }
 
-export async function getStatus(repoPath) {
-  const output = await git(repoPath, ['-c', 'core.quotepath=false', 'status', '--porcelain=v1', '-z', '--branch', '--untracked-files=all'], {}, 'status');
-  return parseStatus(output);
+export async function getStatus(repoPath, literalPath) {
+  const args = ['-c', 'core.quotepath=false', 'status', '--porcelain=v1', '-z', '--branch', '--untracked-files=all'];
+  if (literalPath) args.push('--', literalPath);
+  const output = await git(repoPath, args, { outputLimit: worktreeOutputLimit }, 'status');
+  return { ...parseStatus(output), outputBytes: Buffer.byteLength(output) };
+}
+
+export async function getWorkspaceStatus(repoPath) {
+  let limit;
+  try {
+    return { ...await getStatus(repoPath), worktreeState: 'complete' };
+  } catch (error) {
+    if (error.status !== 413 && error.status !== 504) throw error;
+    limit = error.status === 413 ? 'The worktree exceeded 16,000 changes or 4 MiB of Git status output.'
+      : 'The full working tree took too long to read.';
+  }
+  const inspection = await getInspectionStatus(repoPath);
+  try {
+    const output = await git(repoPath, ['diff', '--cached', '--name-status', '-z', '--no-renames',
+      '--no-ext-diff', '--no-textconv', '--'], {}, 'staged files');
+    const records = output.split('\0');
+    if ((records.length - 1) / 2 > maximumStatusFiles) {
+      throw Object.assign(new Error('The staged file list exceeded its limit.'), { status: 413 });
+    }
+    const files = [];
+    for (let i = 0; i + 1 < records.length - 1; i += 2) {
+      const [index, filename] = [records[i], records[i + 1]];
+      files.push({ path: filename, index, worktree: ' ', staged: true, unstaged: false,
+        untracked: false, conflicted: index === 'U' });
+    }
+    return { ...inspection, files, outputBytes: Buffer.byteLength(output), worktreeState: 'staged-only',
+      statusMessage: `${limit} Showing the staged list only. Git writes are paused. Reduce the changes or use native Git, then refresh.` };
+  } catch (error) {
+    if (error.status !== 413 && error.status !== 504) throw error;
+    return { ...inspection, worktreeState: 'unavailable',
+      statusMessage: `${limit} The staged list could not be read within its limits. Git writes are paused. Reduce the changes or use native Git, then refresh.` };
+  }
 }
 
 export async function getStagedRevision(repoPath) {
-  const entries = await git(repoPath, ['diff', '--cached', '--raw', '-z', '--no-abbrev',
-    '--no-ext-diff', '--no-textconv', '--no-renames', '--'], {}, 'staged changes');
-  return createHash('sha256').update(entries).digest('hex');
+  try {
+    const entries = await git(repoPath, ['diff', '--cached', '--raw', '-z', '--no-abbrev',
+      '--no-ext-diff', '--no-textconv', '--no-renames', '--'], { outputLimit: worktreeOutputLimit }, 'staged changes');
+    return createHash('sha256').update(entries).digest('hex');
+  } catch (error) {
+    if (error.status === 413) throw Object.assign(new Error('The staged review exceeds 4 MiB of Git output. Review and commit smaller groups or use native Git.'), { status: 413 });
+    throw error;
+  }
 }
 
 export async function getInspectionStatus(repoPath) {
@@ -91,8 +138,8 @@ export async function getHistory(repoPath, limit = 30, { offset = 0, search = ''
     const symbolic = await runGit(repoPath, ['symbolic-ref', '--quiet', 'HEAD']);
     const branch = symbolic.stdout.trimEnd();
     if (symbolic.exitCode === 0 && branch.startsWith('refs/heads/')) {
-      const ref = await runGit(repoPath, ['show-ref', '--exists', branch]);
-      if (ref.exitCode === 2) return [];
+      const refs = await runGit(repoPath, ['for-each-ref', '--format=%(refname)', branch]);
+      if (refs.exitCode === 0 && !refs.truncated && !refs.stderr && !refs.stdout.split(/\r?\n/).includes(branch)) return [];
     }
   }
   const format = '--format=%H%x00%an%x00%aI%x00%s';
@@ -110,11 +157,11 @@ export async function getHistory(repoPath, limit = 30, { offset = 0, search = ''
 }
 
 export async function getBranches(repoPath) {
-  const [output, current] = await Promise.all([
-    git(repoPath, ['branch', '--format=%(refname:short)', '--no-color'], {}, 'branch list'),
-    git(repoPath, ['branch', '--show-current'], {}, 'current branch'),
-  ]);
-  return output.split(/\r?\n/).filter(Boolean).map((name) => ({ name, current: name === current.trim() }));
+  const format = '--format=%(if)%(HEAD)%(then)%(refname)%(end)%00%(refname:short)';
+  const output = await git(repoPath, ['branch', format, '--no-color'], {}, 'branch list');
+  const rows = output.split(/\r?\n/).filter(Boolean).map(line => line.split('\0'));
+  const checkedOut = rows.find(([ref]) => ref.startsWith('refs/heads/'))?.[0].slice('refs/heads/'.length);
+  return rows.map(([, name]) => ({ name, current: name === checkedOut }));
 }
 
 function redactRemoteUrl(value) {

@@ -1,5 +1,7 @@
 import path from 'node:path';
 
+const maximumStatusCacheBytes = 16 * 1024 * 1024;
+
 export function workspaceOperations() {
   const trusted = new Map();
   const busy = new Set();
@@ -29,7 +31,15 @@ export function workspaceOperations() {
     entry.result = Promise.resolve().then(read).then((value) => {
       if (entry.invalidated || busy.has(id)) throw changed();
       entry.value = value;
+      entry.bytes = (value.outputBytes || 0) + (value.files?.length || 0) * 256;
       entry.pending = false;
+      let bytes = [...statuses.values()].reduce((total, item) => total + (item.bytes || 0), 0);
+      for (const [otherId, other] of statuses) {
+        if (bytes <= maximumStatusCacheBytes) break;
+        if (otherId === id || other.pending) continue;
+        bytes -= other.bytes;
+        invalidate(otherId);
+      }
       entry.expires = Date.now() + 400;
       return value;
     }).catch((error) => {
@@ -42,9 +52,10 @@ export function workspaceOperations() {
 
   async function mutate(root, operation, identity = null) {
     const id = key(root);
-    if (identity !== null && trusted.get(id) !== identity) throw Object.assign(new Error('Trust this repository for Git writes before continuing.'), { status: 403 });
+    if (identity !== null && trusted.get(id)?.identity !== identity) throw Object.assign(new Error('Trust this repository for Git writes before continuing.'), { status: 403 });
     if (busy.has(id)) throw Object.assign(new Error('A repository operation is already running.'), { status: 409 });
     busy.add(id);
+    if (trusted.has(id)) trusted.set(id, { identity: trusted.get(id).identity });
     invalidate(id);
     try { return await operation(); }
     finally {
@@ -54,13 +65,27 @@ export function workspaceOperations() {
   }
 
   return {
-    trusted: (root, identity) => trusted.get(key(root)) === identity,
+    trusted: (root, identity) => trusted.get(key(root))?.identity === identity,
+    readGuard(root, identity) {
+      const id = key(root);
+      const grant = trusted.get(id);
+      if (grant?.identity !== identity) {
+        throw Object.assign(new Error('Trust this repository before previewing untracked files.'), { status: 403 });
+      }
+      const check = () => {
+        if (grant !== trusted.get(id) || busy.has(id)) {
+          throw Object.assign(new Error('Repository trust or activity changed. Select the file again after refreshing.'), { status: 409 });
+        }
+      };
+      check();
+      return check;
+    },
     setTrust(root, value, identity) {
       invalidate(key(root));
       if (!value) trusted.delete(key(root));
       else {
         if (!trusted.has(key(root)) && trusted.size >= 200) throw new Error('Too many repositories trusted in this session.');
-        trusted.set(key(root), identity);
+        trusted.set(key(root), { identity });
       }
     },
     status,
