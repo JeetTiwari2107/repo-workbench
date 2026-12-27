@@ -292,3 +292,41 @@ test('restore previews enforce the 5 GiB aggregate selection limit before inspec
 
   await assert.rejects(storage.createRestorePreview(root, paths), /5 GiB/i);
 });
+
+test('restore tolerates continuous progress beyond the idle limit and preserves local bytes on a stall', async t => {
+  const { root } = await createGitFixture(t);
+  const file = path.join(root, 'slow.bin');
+  const source = Buffer.from('abcdefgh');
+  await writeFile(file, source);
+  const client = new MemoryS3();
+  const raw = client.send.bind(client);
+  let stalled = false;
+  client.send = async command => {
+    const result = await raw(command);
+    if (!(command instanceof GetObjectCommand) || !command.input.Key.includes('/objects/')) return result;
+    result.Body.destroy();
+    async function* chunks() {
+      for (const byte of source) {
+        await new Promise(resolve => setTimeout(resolve, stalled ? 200 : 32));
+        yield Buffer.from([byte]);
+      }
+    }
+    return { ...result, Body: Readable.from(chunks()) };
+  };
+  const storage = createBackupService({
+    config: { bucket: 'private-bucket', prefix: 'fixture', region: 'us-east-1' },
+    client, restoreDeadline: { idleMs: 140, maximumMs: 1000 },
+  });
+  const backup = await storage.createBackupPreview(root, ['slow.bin']);
+  await storage.backup(backup.previewId, root);
+  await writeFile(file, 'local edit');
+  const first = await storage.createRestorePreview(root, ['slow.bin']);
+  await storage.restore(first.previewId, root, ['slow.bin']);
+  assert.deepEqual(await readFile(file), source);
+  await writeFile(file, 'local edit');
+  stalled = true;
+  const second = await storage.createRestorePreview(root, ['slow.bin']);
+  await assert.rejects(storage.restore(second.previewId, root, ['slow.bin']), { status: 504 });
+  assert.equal(await readFile(file, 'utf8'), 'local edit');
+  assert.deepEqual((await readdir(root)).filter(name => name.startsWith('.localgit-restore-')), []);
+});

@@ -76,8 +76,12 @@ export async function getDiff(repoPath, { path, staged = false } = {}) {
   const args = ['-c', 'core.quotepath=false', 'diff', '--no-ext-diff', '--no-textconv', '--no-color', '--no-renames'];
   if (staged) args.push('--cached');
   if (path !== undefined) args.push('--', await resolveGitPath(repoPath, path));
-  const output = await git(repoPath, args, { outputLimit: 512 * 1024 }, 'diff');
-  return output;
+  try {
+    return await git(repoPath, args, { outputLimit: 512 * 1024 }, 'diff');
+  } catch (error) {
+    if (error.status === 413) throw Object.assign(new Error('This diff is too large to preview. Open the file in your local editor or review the diff with Git.'), { status: 413 });
+    throw error;
+  }
 }
 
 export async function getHistory(repoPath, limit = 30, { offset = 0, search = '' } = {}) {

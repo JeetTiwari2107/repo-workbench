@@ -50,6 +50,12 @@ function App() {
   const [backupPathInput, setBackupPathInput] = useState('');
   const [backupPaths, setBackupPaths] = useState([]);
   const [backupPreview, setBackupPreview] = useState(null);
+  const [backupProgress, setBackupProgress] = useState(null);
+  const [backupRunning, setBackupRunning] = useState(false);
+  const [backupCancelling, setBackupCancelling] = useState(false);
+  const [versions, setVersions] = useState([]);
+  const [nextVersion, setNextVersion] = useState(null);
+  const [restoreSelection, setRestoreSelection] = useState('');
   const [restorePaths, setRestorePaths] = useState([]);
   const [restorePreview, setRestorePreview] = useState(null);
   const [overwritePaths, setOverwritePaths] = useState([]);
@@ -213,17 +219,68 @@ function App() {
     const controller = new AbortController();
     backupRequest.current = controller;
     setBackupError('');
-    const query = `?repo=${encodeURIComponent(repo)}`;
+    const query = new URLSearchParams({ repo });
+    if (restoreSelection) query.set('selection', restoreSelection);
+    const route = restoreSelection ? '/api/backups/versions/manifest?' : '/api/backups/manifest?';
     const options = { signal: controller.signal };
     for (const [request, apply] of [
       [get('/api/backups/config', options), setBackupConfig],
-      [get(`/api/backups/manifest${query}`, options), (value) => setBackupManifest(value.files)],
+      [get(route + query, options), (value) => setBackupManifest(value.files)],
     ]) {
       request.then((value) => { if (!controller.signal.aborted) apply(value); })
         .catch((failure) => { if (!controller.signal.aborted) setBackupError(errorText(failure)); });
     }
     return () => controller.abort();
-  }, [activeTab, repo]);
+  }, [activeTab, repo, restoreSelection]);
+
+  useEffect(() => {
+    if (!backupRunning || !backupPreview) return undefined;
+    const controller = new AbortController();
+    let timer;
+    const query = new URLSearchParams({ repo, previewId: backupPreview.previewId });
+    async function poll() {
+      try {
+        const current = await get('/api/backups/progress?' + query, { signal: controller.signal });
+        if (!controller.signal.aborted) setBackupProgress(current);
+      } catch { /* The submission response reports terminal errors. */ }
+      if (!controller.signal.aborted) timer = setTimeout(poll, 1500);
+    }
+    void poll();
+    return () => { controller.abort(); clearTimeout(timer); };
+  }, [backupRunning, backupPreview, repo]);
+
+  async function loadVersions(cursor) {
+    if (!beginOperation()) return;
+    const query = new URLSearchParams({ repo });
+    if (cursor) query.set('cursor', cursor);
+    try {
+      const history = await get('/api/backups/versions?' + query);
+      if (!cursor && restoreSelection) {
+        const latest = await get('/api/backups/manifest?repo=' + encodeURIComponent(repo));
+        setBackupManifest(latest.files);
+        setRestoreSelection('');
+        setRestorePaths([]); setRestorePreview(null); setOverwritePaths([]);
+      }
+      setVersions(current => cursor ? [...current, ...history.versions] : history.versions);
+      setNextVersion(history.nextCursor);
+      if (!history.versions.length && !cursor) setNotice('No verified backup snapshots are available yet.');
+    } catch (failure) { operationFailure(failure); }
+    finally { endOperation(); }
+  }
+
+  async function selectSnapshot(selection) {
+    if (!beginOperation()) return;
+    try {
+      const query = new URLSearchParams({ repo });
+      if (selection) query.set('selection', selection);
+      const route = selection ? '/api/backups/versions/manifest?' : '/api/backups/manifest?';
+      const manifest = await get(route + query);
+      setBackupManifest(manifest.files);
+      setRestoreSelection(selection);
+      setRestorePaths([]); setRestorePreview(null); setOverwritePaths([]);
+    } catch (failure) { operationFailure(failure); }
+    finally { endOperation(); }
+  }
 
   function selectRepository(id) {
     if (operation.current || id === repo) return;
@@ -237,6 +294,7 @@ function App() {
     setHistorySearch(''); setHistoryOffset(0); setHistoryState('Loading history…'); setRemoteName('');
     setSelectedFile(null); setCheckedFiles([]); setDiff(''); setDiffKind(null); setCommitPreview(null); setCommitMessage(draft?.commitMessage || ''); setBranchName(draft?.branchName || '');
     setBackupConfig(null); setBackupManifest([]); setBackupPathInput(''); setBackupPaths([]); setBackupPreview(null);
+    setBackupProgress(null); setVersions([]); setNextVersion(null); setRestoreSelection('');
     setRestorePaths([]); setRestorePreview(null); setOverwritePaths([]);
     setNotice(''); setError(''); setPanelError(''); setStale(''); setStatusOffline(false); setLastRefresh(null);
     setDiffError(''); setBackupError('');
@@ -300,7 +358,7 @@ function App() {
 
   function addBackupPath(event) {
     event.preventDefault();
-    if (operation.current) return;
+    if (operation.current || backupPreview) return;
     const value = backupPathInput.trim().replaceAll('\\', '/');
     if (!value || backupPaths.includes(value)) return;
     setBackupPaths((items) => [...items, value]);
@@ -312,30 +370,54 @@ function App() {
     if (!beginOperation()) return;
     try {
       const preview = await post('/api/backups/preview', { repo, paths: backupPaths });
-      setBackupPreview(preview);
+      setBackupPreview(preview); setBackupProgress(null);
     } catch (failure) { operationFailure(failure); }
     finally { endOperation(); }
   }
 
   async function startBackup() {
     if (!beginOperation()) return;
+    setBackupRunning(true);
     try {
-      await post('/api/backups/backup', { repo, previewId: backupPreview.previewId });
-      setNotice('Selected files were backed up to your S3 bucket.');
-      setBackupPreview(null); setBackupPaths([]);
-      const manifest = await get(`/api/backups/manifest?repo=${encodeURIComponent(repo)}`);
+      const result = await post('/api/backups/backup', { repo, previewId: backupPreview.previewId });
+      setNotice(result.cleanupPending ? 'Backup saved. Temporary S3 cleanup is pending.' : 'Selected files were backed up to your S3 bucket.');
+      setBackupPreview(null); setBackupPaths([]); setBackupProgress(null);
+      setRestoreSelection(''); setRestorePaths([]); setRestorePreview(null); setOverwritePaths([]);
+      const manifest = await get('/api/backups/manifest?repo=' + encodeURIComponent(repo));
       setBackupManifest(manifest.files);
     } catch (failure) {
-      if (isConnectionError(failure)) setBackupPreview(null);
+      if (failure.payload?.details?.resumable) {
+        setBackupProgress(current => ({ ...current, phase: 'paused', totalBytes: backupPreview.totalBytes }));
+      }
+      if (failure.status === 409 && !failure.payload?.details?.resumable) {
+        setBackupPreview(null); setBackupProgress(null);
+      }
       operationFailure(failure, errorText(failure), true);
+    } finally {
+      setBackupRunning(false);
+      endOperation();
     }
-    finally { endOperation(); }
+  }
+
+  async function cancelBackup() {
+    if (backupCancelling || !backupPreview) return;
+    setBackupCancelling(true);
+    try {
+      const result = await post('/api/backups/cancel', { repo, previewId: backupPreview.previewId });
+      setNotice(result.pending ? 'Cancelling backup…' : 'Backup preview cancelled.');
+      if (!result.pending) { setBackupPreview(null); setBackupProgress(null); }
+    } catch (failure) {
+      if (failure.status === 409 && /expired/.test(errorText(failure))) {
+        setBackupPreview(null); setBackupProgress(null);
+      }
+      operationFailure(failure);
+    } finally { setBackupCancelling(false); }
   }
 
   async function previewRestore() {
     if (!beginOperation()) return;
     try {
-      const preview = await post('/api/backups/restore/preview', { repo, paths: restorePaths });
+      const preview = await post('/api/backups/restore/preview', { repo, paths: restorePaths, ...(restoreSelection ? { selection: restoreSelection } : {}) });
       setRestorePreview(preview); setOverwritePaths([]);
     } catch (failure) { operationFailure(failure); }
     finally { endOperation(); }
@@ -347,6 +429,7 @@ function App() {
       await post('/api/backups/restore', { repo, previewId: restorePreview.previewId, confirmOverwritePaths: overwritePaths });
       setNotice('Selected files were restored and verified.');
       setRestorePreview(null); setRestorePaths([]); setOverwritePaths([]);
+      setRestoreSelection('');
       const manifest = await get(`/api/backups/manifest?repo=${encodeURIComponent(repo)}`);
       setBackupManifest(manifest.files);
       await refresh(false, true);
@@ -468,13 +551,27 @@ function App() {
           <div className="backup-panel panel"><div className="backup-icon">☁</div><div className="backup-intro"><p className="eyebrow">Personal storage</p><h2>S3 backups</h2><p>Back up only files you select to your S3-compatible bucket. Git remains the shared history; these personal backups are private to your bucket.</p>{backupConfig?.configured && backupConfig.enabled ? <p className="config-state"><i className="green-dot" /> S3 enabled · {backupConfig.region} · credentials stay on this machine</p> : <p className="config-state muted">S3 is optional and currently disabled. Set <code>LOCAL_GIT_S3_BUCKET</code> and your AWS profile or environment credentials, then restart Repo Workbench.</p>}</div></div>
           <div className="backup-columns">
             <section className="panel backup-card"><div className="panel-heading"><div><strong>Back up files</strong><span>Choose repository-relative paths</span></div></div><div className="backup-card-body">
-              <form className="backup-path-form" onSubmit={addBackupPath}><input aria-label="File path to back up" placeholder="assets/video.mp4" value={backupPathInput} onChange={(event) => setBackupPathInput(event.target.value)} disabled={busy || !backupConfig?.enabled} /><button className="button subtle" type="submit" disabled={busy || !backupConfig?.enabled || !backupPathInput.trim()}>Add</button></form>
-              {backupPaths.length > 0 && <div className="selected-paths">{backupPaths.map((item) => <div className="selected-path" key={item}><code>{item}</code><button aria-label={`Remove ${item}`} disabled={busy} onClick={() => { setBackupPaths((paths) => paths.filter((path) => path !== item)); setBackupPreview(null); }}>×</button></div>)}</div>}
-              <button className="button primary" onClick={previewBackup} disabled={!backupConfig?.enabled || !backupPaths.length || writesPaused}>Preview selected files</button>
-              {backupPreview && <div className="preview-box"><strong>Ready to upload · {formatBytes(backupPreview.totalBytes)}</strong>{backupPreview.files.map((item) => <div className="preview-file" key={item.path}><code>{item.path}</code><span>{formatBytes(item.size)} · SHA-256 {item.sha256.slice(0, 12)}…</span></div>)}<button className="button primary" onClick={startBackup} disabled={writesPaused}>Back up these files</button></div>}
+              <form className="backup-path-form" onSubmit={addBackupPath}><input aria-label="File path to back up" placeholder="assets/video.mp4" value={backupPathInput} onChange={(event) => setBackupPathInput(event.target.value)} disabled={busy || Boolean(backupPreview) || !backupConfig?.enabled} /><button className="button subtle" type="submit" disabled={busy || Boolean(backupPreview) || !backupConfig?.enabled || !backupPathInput.trim()}>Add</button></form>
+              {backupPaths.length > 0 && <div className="selected-paths">{backupPaths.map((item) => <div className="selected-path" key={item}><code>{item}</code><button aria-label={`Remove ${item}`} disabled={busy || Boolean(backupPreview)} onClick={() => { setBackupPaths((paths) => paths.filter((path) => path !== item)); setBackupPreview(null); }}>×</button></div>)}</div>}
+              <button className="button primary" onClick={previewBackup} disabled={!backupConfig?.enabled || !backupPaths.length || Boolean(backupPreview) || writesPaused}>Preview selected files</button>
+              {backupPreview && <div className="preview-box"><strong>Ready to upload · {formatBytes(backupPreview.totalBytes)}</strong>{backupPreview.files.map((item) => <div className="preview-file" key={item.path}><code>{item.path}</code><span>{formatBytes(item.size)} · SHA-256 {item.sha256.slice(0, 12)}…</span></div>)}<button className="button primary" onClick={startBackup} disabled={writesPaused || backupCancelling}>{backupProgress?.phase === 'paused' ? 'Resume backup' : 'Back up these files'}</button>
+                <button className="button subtle" onClick={cancelBackup} disabled={backupCancelling || statusOffline || (busy && !backupRunning)}>{backupCancelling ? 'Cancelling…' : 'Cancel backup'}</button>
+                {(backupRunning || backupProgress?.phase === 'paused') && <div className="backup-progress" role="status">
+                  <progress aria-label="Backup upload progress" value={backupProgress?.completedBytes || 0} max={backupPreview.totalBytes || 1} />
+                  <span>{backupProgress?.phase === 'paused' ? 'Upload paused. Resume with this preview.' : formatBytes(backupProgress?.completedBytes || 0) + ' of ' + formatBytes(backupPreview.totalBytes) + ' uploaded'}</span>
+                </div>}
+              </div>}
               <p className="hint small-hint">Credentials, .env files, .git, SSH keys, and local settings are blocked. Files up to 2 GiB each are streamed and hash-checked.</p>
             </div></section>
-            <section className="panel backup-card"><div className="panel-heading"><div><strong>Restore files</strong><span>{backupManifest.length} files in the remote manifest</span></div><button className="icon-button" aria-label="Refresh manifest" disabled={writesPaused || !backupConfig?.enabled} onClick={async () => { if (!beginOperation()) return; try { const manifest = await get(`/api/backups/manifest?repo=${encodeURIComponent(repo)}`); setBackupManifest(manifest.files); } catch (failure) { operationFailure(failure); } finally { endOperation(); } }}>↻</button></div><div className="backup-card-body">
+            <section className="panel backup-card"><div className="panel-heading"><div><strong>Restore files</strong><span>{backupManifest.length} files in the remote manifest</span></div><button className="icon-button" aria-label="Refresh manifest" disabled={writesPaused || !backupConfig?.enabled} onClick={() => selectSnapshot(restoreSelection)}>↻</button></div><div className="backup-card-body">
+              {backupConfig?.enabled && <div className="backup-history">
+                <button className="button subtle" disabled={busy} onClick={() => loadVersions()}>{restoreSelection ? 'Reload history and show latest' : 'Load backup history'}</button>
+                {versions.length > 0 && <label>Backup snapshot <select value={restoreSelection} disabled={busy} onChange={event => selectSnapshot(event.target.value)}>
+                  <option value="">Latest backup</option>
+                  {versions.map(version => <option key={version.id} value={version.selection}>{new Date(version.updatedAt).toLocaleString()} · {version.context?.branch || 'No recorded branch'}{version.context?.commit ? ' · ' + version.context.commit.slice(0, 8) : ''}</option>)}
+                </select></label>}
+                {nextVersion && <button className="button subtle" disabled={busy} onClick={() => loadVersions(nextVersion)}>Older snapshots</button>}
+              </div>}
               {backupManifest.length ? <div className="manifest-list">{backupManifest.map((item) => <label className="manifest-item" key={item.path}><input type="checkbox" checked={restorePaths.includes(item.path)} disabled={busy} onChange={(event) => { setRestorePaths((paths) => event.target.checked ? [...paths, item.path] : paths.filter((path) => path !== item.path)); setRestorePreview(null); }} /><span><code>{item.path}</code><small>{formatBytes(item.size)} · SHA-256 {item.sha256.slice(0, 12)}…</small></span></label>)}</div> : <p className="center-muted compact">No backup manifest found for this repository.</p>}
               <button className="button subtle" onClick={previewRestore} disabled={!restorePaths.length || writesPaused}>Preview restore</button>
               {restorePreview && <div className="preview-box"><strong>Restore preview</strong>{restorePreview.files.map((item) => <div className="restore-file" key={item.path}><div><code>{item.path}</code><span>{item.exists ? item.overwriteRequired ? 'Local file differs' : 'Local file matches' : 'File will be created'}</span></div>{item.overwriteRequired && <label className="overwrite-confirm"><input type="checkbox" checked={overwritePaths.includes(item.path)} disabled={busy} onChange={(event) => setOverwritePaths((paths) => event.target.checked ? [...paths, item.path] : paths.filter((path) => path !== item.path))} /> Confirm overwrite of this exact file</label>}</div>)}<button className="button primary" onClick={startRestore} disabled={writesPaused || restorePreview.files.some((item) => item.overwriteRequired && !overwritePaths.includes(item.path))}>Restore selected files</button></div>}

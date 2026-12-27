@@ -10,7 +10,7 @@ async function loadLocalSettings() {
   try { contents = await readFile(path.resolve('.localgit-studio.env'), 'utf8'); }
   catch (error) { if (error.code === 'ENOENT') return; throw new Error('The local settings file could not be read.'); }
   if (Buffer.byteLength(contents, 'utf8') > 16 * 1024) throw new Error('The local settings file is too large.');
-  const allowed = new Set(['LOCAL_GIT_PORT', 'LOCAL_GIT_S3_BUCKET', 'LOCAL_GIT_S3_REGION', 'LOCAL_GIT_S3_PREFIX', 'LOCAL_GIT_S3_ENDPOINT', 'AWS_PROFILE']);
+  const allowed = new Set(['LOCAL_GIT_PORT', 'LOCAL_GIT_S3_BUCKET', 'LOCAL_GIT_S3_REGION', 'LOCAL_GIT_S3_PREFIX', 'LOCAL_GIT_S3_ENDPOINT', 'LOCAL_GIT_S3_PART_MIB', 'LOCAL_GIT_S3_CONCURRENCY', 'AWS_PROFILE']);
   for (const line of contents.replace(/^\uFEFF/, '').split(/\r?\n/)) {
     const trimmed = line.trim();
     if (!trimmed || trimmed.startsWith('#')) continue;

@@ -149,3 +149,9 @@ body { background: var(--workbench-canvas); }
   .branch-control, .new-branch { min-width: 0; }
   .toolbar { padding-inline: 12px; }
 }
+
+.backup-progress, .backup-history, .backup-history label { display: grid; gap: 6px; min-width: 0; }
+.backup-progress progress, .backup-history select { width: 100%; }
+.backup-progress span { color: var(--workbench-text-muted); font-size: 12px; }
+.backup-history select { min-height: 36px; padding: 4px 6px; }
+.backup-history .button { justify-self: start; }

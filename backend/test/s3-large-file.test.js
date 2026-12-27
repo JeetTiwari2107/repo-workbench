@@ -6,7 +6,7 @@ import { copyFile, readFile, readdir, stat, unlink, writeFile } from 'node:fs/pr
 import path from 'node:path';
 import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
-import { CopyObjectCommand, DeleteObjectCommand, GetObjectCommand, PutObjectCommand } from '@aws-sdk/client-s3';
+import { AbortMultipartUploadCommand, CompleteMultipartUploadCommand, CopyObjectCommand, CreateMultipartUploadCommand, DeleteObjectCommand, GetObjectCommand, PutObjectCommand, UploadPartCommand } from '@aws-sdk/client-s3';
 import { createBackupService } from '../src/storage/backup-service.js';
 import { createGitFixture, createTempDirectory } from './helpers/git-fixture.js';
 
@@ -28,6 +28,10 @@ class DiskS3 {
   #nextFile = 0;
   objects = new Map();
   failUpload = false;
+  interruptedParts = 0;
+  parts = new Map();
+  sentParts = [];
+  largestPartBytes = 0;
   corruptKey = null;
   failedUploadBytes = 0;
   largestPutChunk = 0;
@@ -44,6 +48,70 @@ class DiskS3 {
     const input = command.input;
     assert.equal(input.Bucket, bucket);
     const previous = this.objects.get(input.Key);
+
+    if (command instanceof CreateMultipartUploadCommand) {
+      assert.equal(input.ChecksumAlgorithm, 'SHA256');
+      const uploadId = this.newFile();
+      this.parts.set(uploadId, { key: input.Key, files: new Map() });
+      return { UploadId: uploadId };
+    }
+
+    if (command instanceof UploadPartCommand) {
+      const upload = this.parts.get(input.UploadId);
+      assert.equal(upload?.key, input.Key);
+      this.sentParts.push(input.PartNumber);
+      this.largestPartBytes = Math.max(this.largestPartBytes, input.Body.length);
+      if (input.PartNumber === 2 && this.interruptedParts > 0) {
+        this.interruptedParts--;
+        throw Object.assign(new Error('simulated S3 unavailable'), { $metadata: { httpStatusCode: 503 } });
+      }
+      assert.equal(input.ContentLength, input.Body.length);
+      const checksum = createHash('sha256').update(input.Body).digest('base64');
+      assert.equal(input.ChecksumSHA256, checksum);
+      const file = this.newFile();
+      await writeFile(file, input.Body, { flag: 'wx', signal: abortSignal });
+      const old = upload.files.get(input.PartNumber);
+      if (old) await removeFile(old.file);
+      const etag = '"' + checksum + '"';
+      upload.files.set(input.PartNumber, { file, etag, checksum });
+      return { ETag: etag, ChecksumSHA256: checksum };
+    }
+
+    if (command instanceof CompleteMultipartUploadCommand) {
+      const upload = this.parts.get(input.UploadId);
+      assert.equal(upload?.key, input.Key);
+      const parts = input.MultipartUpload.Parts;
+      assert.equal(parts.length, upload.files.size);
+      let bytes = 0;
+      const hash = createHash('sha256');
+      async function* chunks() {
+        for (const [index, part] of parts.entries()) {
+          assert.equal(part.PartNumber, index + 1);
+          const saved = upload.files.get(part.PartNumber);
+          assert.equal(part.ETag, saved.etag);
+          assert.equal(part.ChecksumSHA256, saved.checksum);
+          for await (const chunk of createReadStream(saved.file)) {
+            hash.update(chunk);
+            bytes += chunk.length;
+            yield chunk;
+          }
+        }
+      }
+      const file = this.newFile();
+      await pipeline(Readable.from(chunks()), createWriteStream(file, { flags: 'wx' }), { signal: abortSignal });
+      for (const part of upload.files.values()) await removeFile(part.file);
+      this.parts.delete(input.UploadId);
+      const etag = '"' + hash.digest('hex') + '"';
+      this.objects.set(input.Key, { file, bytes, etag });
+      return { ETag: etag };
+    }
+
+    if (command instanceof AbortMultipartUploadCommand) {
+      const upload = this.parts.get(input.UploadId);
+      for (const part of upload?.files.values() ?? []) await removeFile(part.file);
+      this.parts.delete(input.UploadId);
+      return {};
+    }
 
     if (command instanceof PutObjectCommand) {
       if ((input.IfMatch && previous?.etag !== input.IfMatch) || (input.IfNoneMatch === '*' && previous)) {
@@ -164,13 +232,18 @@ test('large-file disk-backed backup and restore preserve data across transfer an
     for (const name of names) expected.set(name, await checksum(localFile(name)));
 
     const backup = await storage.createBackupPreview(root, names);
-    client.failUpload = true;
-    await assert.rejects(storage.backup(backup.previewId, root), { status: 502 });
-    assert.ok(client.failedUploadBytes >= 8 * MiB && client.failedUploadBytes < sizes.get(names[0]));
-    assert.equal(client.objects.size, 0, 'failure left no manifest or staging object');
-    assert.deepEqual(await readdir(storeRoot), [], 'failure left no partial disk object');
+    client.interruptedParts = 2;
+    await assert.rejects(storage.backup(backup.previewId, root), { status: 503, details: { resumable: true } });
+    assert.deepEqual(await storage.backupProgress(backup.previewId, root), {
+      phase: 'paused', completedBytes: 8 * MiB, totalBytes: 288 * MiB,
+    });
+    assert.equal(client.objects.size, 0, 'paused transfer exposes no manifest or object');
+    assert.equal(client.parts.size, 1);
+    assert.deepEqual(client.sentParts, [1, 2, 2]);
 
     await storage.backup(backup.previewId, root);
+    assert.equal(client.sentParts.filter(n => n === 1).length, 1, 'acknowledged part was reused');
+    assert.equal(client.parts.size, 0);
     const manifest = await storage.getManifest(root);
     assert.equal(manifest.files.length, names.length);
     assert.equal([...client.objects.keys()].filter(key => key.includes('/manifest-versions/')).length, 1);
@@ -179,8 +252,12 @@ test('large-file disk-backed backup and restore preserve data across transfer an
     const [manifestKey, manifestObject] = [...client.objects.entries()].find(([key]) => key.endsWith('/manifest.json'));
     const storedManifestText = await readFile(manifestObject.file, 'utf8');
     const storedFiles = JSON.parse(storedManifestText).files;
+    const active = JSON.parse(storedManifestText);
     const version = [...client.objects.entries()].find(([key]) => key.includes('/manifest-versions/'))[1];
-    assert.equal(await readFile(version.file, 'utf8'), storedManifestText);
+    assert.equal(await checksum(version.file), active.history.sha256);
+    const initialHistory = await storage.getVersions(root);
+    assert.equal(initialHistory.versions.length, 1);
+    assert.equal(initialHistory.versions[0].context.branch, 'main');
     assert.equal(storedFiles.length, names.length);
     for (const entry of manifest.files) {
       assert.equal(entry.size, sizes.get(entry.path));
@@ -192,12 +269,24 @@ test('large-file disk-backed backup and restore preserve data across transfer an
       assert.equal(await checksum(stored.file), expected.get(entry.path));
     }
 
+    const secondary = localFile(names[1]);
+    await unlink(secondary);
+    await makeFixture(secondary, sizes.get(names[1]), 0x63);
+    const newDigest = await checksum(secondary);
+    const next = await storage.createBackupPreview(root, [names[1]]);
+    await storage.backup(next.previewId, root);
+    const history = await storage.getVersions(root);
+    assert.equal(history.versions.length, 2);
+    assert.equal((await storage.getManifest(root)).files.find(f => f.path === names[1]).sha256, newDigest);
+    const older = history.versions[1].selection;
+    assert.equal((await storage.getVersionManifest(root, older)).files.find(f => f.path === names[1]).sha256, expected.get(names[1]));
+
     const marker = 'local edit that must survive a failed restore';
     const changed = localFile(names[0]);
     const missing = localFile(names[1]);
     await writeFile(changed, marker);
     await unlink(missing);
-    const restore = await storage.createRestorePreview(root, names);
+    const restore = await storage.createRestorePreview(root, names, older);
     assert.equal(restore.files.find(file => file.path === names[0]).overwriteRequired, true);
     assert.equal(restore.files.find(file => file.path === names[1]).exists, false);
     await assert.rejects(storage.restore(restore.previewId, root), { status: 409 });
@@ -208,18 +297,27 @@ test('large-file disk-backed backup and restore preserve data across transfer an
     await assertNoRestoreTemps(root);
 
     client.corruptKey = null;
-    const retry = await storage.createRestorePreview(root, names);
+    const retry = await storage.createRestorePreview(root, names, older);
     await storage.restore(retry.previewId, root, [names[0]]);
     for (const name of names) {
       assert.equal((await stat(localFile(name))).size, sizes.get(name));
       assert.equal(await checksum(localFile(name)), expected.get(name));
     }
     await assertNoRestoreTemps(root);
+    const cancelled = await storage.createBackupPreview(root, [names[0]]);
+    client.interruptedParts = 2;
+    await assert.rejects(storage.backup(cancelled.previewId, root), { status: 503 });
+    assert.equal(client.parts.size, 1);
+    assert.deepEqual(await storage.cancelBackup(cancelled.previewId, root), { cancelled: true, pending: false });
+    assert.equal(client.parts.size, 0);
+    assert.equal((await storage.getVersions(root)).versions.length, 2);
+    assert.ok([...client.objects.keys()].every(key => !key.includes('/staging/')));
     sample();
     const delta = sampledPeak - baseline;
     t.diagnostic(JSON.stringify({
       fixtureMiB: [...sizes.values()].map(bytes => bytes / MiB),
-      failedUploadBytes: client.failedUploadBytes,
+      reusedParts: 1,
+      largestPartBytes: client.largestPartBytes,
       elapsedMs: Math.round(performance.now() - start),
       largestPutChunkBytes: client.largestPutChunk,
       rssBaselineMiB: +(baseline / MiB).toFixed(1),
@@ -227,7 +325,7 @@ test('large-file disk-backed backup and restore preserve data across transfer an
       rssGrowthMiB: +(delta / MiB).toFixed(1),
       sampleIntervalMs: 20,
     }));
-    assert.ok(client.largestPutChunk <= MiB, 'fake must observe bounded upload chunks');
+    assert.ok(client.largestPutChunk <= MiB && client.largestPartBytes <= 8 * MiB, 'fake must observe bounded upload chunks');
     assert.ok(delta < 128 * MiB, 'test process RSS growth must stay below half the largest file');
   } finally {
     clearInterval(timer);

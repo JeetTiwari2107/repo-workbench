@@ -8,6 +8,14 @@ function normalizePrefix(value) {
   return prefix;
 }
 
+function boundedInteger(value, fallback, min, max, label) {
+  if (value === undefined || value === '') return fallback;
+  if (!/^[0-9]+$/.test(value) || !Number.isInteger(Number(value)) || Number(value) < min || Number(value) > max) {
+    throw new Error(label + ' must be an integer from ' + min + ' to ' + max + '.');
+  }
+  return Number(value);
+}
+
 export function getS3Config(env = process.env) {
   const bucket = (env.LOCAL_GIT_S3_BUCKET || '').trim();
   if (bucket && (bucket.length > 63 || !/^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/.test(bucket) || bucket.includes('..'))) {
@@ -26,7 +34,9 @@ export function getS3Config(env = process.env) {
       throw new Error('LOCAL_GIT_S3_ENDPOINT must use HTTPS unless it points to a loopback host.');
     }
   }
-  return Object.freeze({ bucket, prefix: normalizePrefix(env.LOCAL_GIT_S3_PREFIX), region, endpoint });
+  return Object.freeze({ bucket, prefix: normalizePrefix(env.LOCAL_GIT_S3_PREFIX), region, endpoint,
+    partBytes: boundedInteger(env.LOCAL_GIT_S3_PART_MIB, 8, 8, 32, 'LOCAL_GIT_S3_PART_MIB') * 1024 * 1024,
+    maxTransfers: boundedInteger(env.LOCAL_GIT_S3_CONCURRENCY, 2, 1, 2, 'LOCAL_GIT_S3_CONCURRENCY') });
 }
 
 export function createS3Client(config) {
