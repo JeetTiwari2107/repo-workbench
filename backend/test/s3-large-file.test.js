@@ -233,7 +233,9 @@ test('large-file disk-backed backup and restore preserve data across transfer an
 
     const backup = await storage.createBackupPreview(root, names);
     client.interruptedParts = 2;
-    await assert.rejects(storage.backup(backup.previewId, root), { status: 503, details: { resumable: true } });
+    await assert.rejects(storage.backup(backup.previewId, root), {
+      status: 503, details: { resumable: true, completedBytes: 8 * MiB },
+    });
     assert.deepEqual(await storage.backupProgress(backup.previewId, root), {
       phase: 'paused', completedBytes: 8 * MiB, totalBytes: 288 * MiB,
     });

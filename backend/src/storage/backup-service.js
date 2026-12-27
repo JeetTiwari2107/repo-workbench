@@ -605,16 +605,17 @@ export function createBackupService({ config, client = createS3Client(config), c
       const cancelled = preview.controller.signal.aborted;
       const resumable = !cancelled && error.details?.resumable === true;
       preview.phase = resumable ? 'paused' : 'failed';
-      if (!resumable) {
-        const cleaned = await cleanMultipart(preview);
-        if (cancelled && cleaned) forgetPreview(previewId, preview);
-        if (cancelled) {
-          if (!cleaned) {
-            preview.phase = 'cleanup-pending';
-            throw statusError('Backup cancelled. Retry cancellation to finish S3 cleanup.', 502, { cleanupPending: true });
-          }
-          throw statusError('Backup cancelled.', 409);
+      if (resumable) {
+        throw statusError(error.message, error.status, { ...error.details, completedBytes: preview.completedBytes });
+      }
+      const cleaned = await cleanMultipart(preview);
+      if (cancelled && cleaned) forgetPreview(previewId, preview);
+      if (cancelled) {
+        if (!cleaned) {
+          preview.phase = 'cleanup-pending';
+          throw statusError('Backup cancelled. Retry cancellation to finish S3 cleanup.', 502, { cleanupPending: true });
         }
+        throw statusError('Backup cancelled.', 409);
       }
       throw error;
     } finally {

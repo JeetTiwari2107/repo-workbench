@@ -387,7 +387,11 @@ function App() {
       setBackupManifest(manifest.files);
     } catch (failure) {
       if (failure.payload?.details?.resumable) {
-        setBackupProgress(current => ({ ...current, phase: 'paused', totalBytes: backupPreview.totalBytes }));
+        setBackupProgress({
+          phase: 'paused',
+          completedBytes: failure.payload.details.completedBytes,
+          totalBytes: backupPreview.totalBytes,
+        });
       }
       if (failure.status === 409 && !failure.payload?.details?.resumable) {
         setBackupPreview(null); setBackupProgress(null);
@@ -558,7 +562,7 @@ function App() {
                 <button className="button subtle" onClick={cancelBackup} disabled={backupCancelling || statusOffline || (busy && !backupRunning)}>{backupCancelling ? 'Cancelling…' : 'Cancel backup'}</button>
                 {(backupRunning || backupProgress?.phase === 'paused') && <div className="backup-progress" role="status">
                   <progress aria-label="Backup upload progress" value={backupProgress?.completedBytes || 0} max={backupPreview.totalBytes || 1} />
-                  <span>{backupProgress?.phase === 'paused' ? 'Upload paused. Resume with this preview.' : formatBytes(backupProgress?.completedBytes || 0) + ' of ' + formatBytes(backupPreview.totalBytes) + ' uploaded'}</span>
+                  <span>{formatBytes(backupProgress?.completedBytes || 0)} of {formatBytes(backupPreview.totalBytes)} uploaded{backupProgress?.phase === 'paused' && ' · Upload paused. Resume with this preview.'}</span>
                 </div>}
               </div>}
               <p className="hint small-hint">Credentials, .env files, .git, SSH keys, and local settings are blocked. Files up to 2 GiB each are streamed and hash-checked.</p>
