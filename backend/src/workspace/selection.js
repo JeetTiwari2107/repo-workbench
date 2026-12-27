@@ -1,5 +1,6 @@
 import { lstat, realpath } from 'node:fs/promises';
 import path from 'node:path';
+import { validateRepository } from './paths.js';
 
 const usage = 'Usage: npm start -- --root <directory> | --repo <git-repository>';
 
@@ -23,22 +24,11 @@ async function assertDirectory(directory) {
   if (!details.isDirectory()) throw new Error('Selected workspace path must be a directory.');
 }
 
-async function isGitRepository(directory) {
-  try {
-    const marker = await lstat(path.join(directory, '.git'));
-    return marker.isDirectory() || marker.isFile();
-  } catch {
-    return false;
-  }
-}
-
 export async function resolveWorkspaceSelection(selection) {
   if (!selection || !['root', 'repo'].includes(selection.mode)) throw new Error('Workspace mode must be root or repo.');
   if (typeof selection.path !== 'string' || selection.path.trim() === '') throw new Error('Workspace path is required.');
   const root = await realpath(path.resolve(selection.path));
   await assertDirectory(root);
-  if (selection.mode === 'repo' && !(await isGitRepository(root))) {
-    throw new Error('Selected directory is not a Git repository.');
-  }
+  if (selection.mode === 'repo') await validateRepository(root);
   return Object.freeze({ mode: selection.mode, root });
 }

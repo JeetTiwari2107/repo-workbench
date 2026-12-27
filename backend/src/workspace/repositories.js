@@ -1,6 +1,7 @@
 import { lstat, readdir, realpath } from 'node:fs/promises';
 import path from 'node:path';
 import { runGit } from '../git/git-runner.js';
+import { validateRepository } from './paths.js';
 
 const ignoredDirectories = new Set(['.git', 'node_modules', '.local', '.cache', '.codex', 'dist', 'build', 'coverage', 'vendor']);
 const maximumRepositories = 200;
@@ -22,6 +23,7 @@ async function hasGitMarker(directory) {
 
 export async function listRepositories(workspace) {
   if (workspace.mode === 'repo' || await hasGitMarker(workspace.root)) {
+    await validateRepository(workspace.root);
     return [{ id: '.', name: path.basename(workspace.root), path: '.' }];
   }
   const repositories = [];
@@ -31,7 +33,12 @@ export async function listRepositories(workspace) {
   while (queue.length && repositories.length < maximumRepositories && visited < maximumDirectories) {
     const current = queue.shift();
     if (current.relative !== '.' && await hasGitMarker(current.directory)) {
-      repositories.push({ id: current.relative, name: path.basename(current.directory), path: current.relative });
+      try {
+        await validateRepository(current.directory);
+        repositories.push({ id: current.relative, name: path.basename(current.directory), path: current.relative });
+      } catch {
+        // Metadata outside this directory is not part of the workspace.
+      }
       continue;
     }
     if (current.depth >= 3) continue;

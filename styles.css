@@ -65,16 +65,12 @@ a { color: inherit; }
 .brand strong { font-weight: 800; }
 
 .brand-mark {
-  display: grid;
+  display: block;
+  flex: none;
   width: 34px;
   height: 34px;
-  place-items: center;
   border-radius: 11px;
-  background: linear-gradient(145deg, #567af1, #3455d9);
   box-shadow: 0 5px 12px #3d62e931;
-  color: #fff;
-  font-size: 16px;
-  font-weight: 800;
 }
 
 nav { display: flex; gap: 34px; }
@@ -199,7 +195,7 @@ h1 span { color: var(--blue); }
   border-radius: 22px; color: var(--muted); font-size: 11px; font-weight: 650; transform: translate(-50%, -50%);
 }
 
-.center-glyph { display: grid; width: 43px; height: 43px; place-items: center; border-radius: 14px; background: #edf1ff; color: var(--blue); font-size: 22px; font-weight: 850; }
+.center-glyph { display: block; width: 43px; height: 43px; border-radius: 14px; }
 
 .art-card-editor { top: 55px; left: 43px; width: 142px; height: 89px; flex-direction: column; align-items: flex-start; justify-content: center; gap: 8px; padding: 13px; border-radius: 13px; }
 .code-dot { width: 6px; height: 6px; border-radius: 50%; background: #83a0fa; }
@@ -271,7 +267,7 @@ h1 span { color: var(--blue); }
 
 .site-footer { min-height: 88px; border-top: 1px solid var(--line); }
 .footer-brand { font-size: 13px; }
-.footer-brand .brand-mark { width: 29px; height: 29px; border-radius: 9px; font-size: 14px; }
+.footer-brand .brand-mark { width: 29px; height: 29px; border-radius: 9px; }
 .site-footer p { margin: 0; color: #8591a4; font-size: 11px; }
 .site-footer > a:last-child { font-size: 11px; }
 

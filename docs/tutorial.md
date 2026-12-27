@@ -1,56 +1,42 @@
-# LocalGit Studio Tutorial
+# Repo Workbench tutorial
 
-This guide walks through running LocalGit Studio with an existing Git repository. The app runs locally and does not upload your working tree.
+## Start from a provided checkout
 
-## Requirements
-
-- Node.js 22.12 or newer
-- Git 2.40 or newer
-
-## Install and start
-
-Clone the public repository, install its dependencies, and start the app with the path to a repository you own:
+Install Node.js 24.x, npm and Git 2.40 or newer. Open a terminal in the provided **Repo Workbench** directory:
 
 ```powershell
-git clone https://github.com/JeetTiwari2107/localgit-studio.git
-Set-Location localgit-studio
 npm run setup
 npm start -- --repo "C:\work\your-project"
 ```
 
-Open [http://127.0.0.1:3000](http://127.0.0.1:3000) in your browser. The server binds to loopback on your computer. To browse repositories inside one workspace directory, start it with `--root` instead:
+Open [http://127.0.0.1:3000](http://127.0.0.1:3000). The production server serves the built interface and API on loopback. To select repositories under a folder, use:
 
 ```powershell
 npm start -- --root "D:\workspaces"
 ```
 
-Use either `--repo` or `--root`; choose a directory you intend to work with.
+Use one of `--repo` or `--root` per launch and choose a directory you intend to work with. Open the same working tree in your editor to keep editing normally.
 
-## Review and manage a repository
+## Review and manage changes
 
-Select the repository or workspace you want to work in. Use the interface to review the current branch, working tree changes, staged changes, diffs, recent commits, and remotes. Stage and unstage files deliberately, review the staged diff, then enter a commit message to commit. Branch creation and switching, fetch, fast-forward-only pull, and push use the Git installation on your computer.
+1. Select a repository. Verify its folder before enabling trust. The current server session remembers the trust decision. Trusted Git configuration can run local programs.
+2. Use **Changes** to inspect the working tree and open a file diff. Select files to stage or unstage.
+3. Choose **Review staged files** to inspect the staged selection. Enter a commit message, then commit. If the staged index changed, review it again before retrying.
+4. Use the branch picker or **Create** to work with branches. Use **History** to review commits.
+5. Select a remote and verify its fetch and push destinations before using either. Pull accepts fast-forward changes only, and the app does not force-push.
 
-The selected directory remains a normal Git working tree. You can open the same folder in VS Code or another editor; saved edits appear in the working tree.
+If the working tree is stale, refresh it before writing. If the local server is unavailable, start or restart it and use **Retry**. Retry checks the connection and repository state. When a write was interrupted, verify whether it completed before repeating it.
 
-## Develop LocalGit Studio
-
-To run the Vite interface and local API with a repository selected, use:
+## Develop and test locally
 
 ```powershell
 npm run dev -- --repo "C:\work\your-project"
+npm test
+npm run build
 ```
 
-Or use `npm run dev -- --root "D:\workspaces"` for a workspace directory. Build the frontend with `npm run build`. Run the project checks with `npm test`.
+Stop the development server before running checks that use the same port. See [README](../README.md) for the verification and benchmark commands, and [architecture](architecture.md) for process boundaries.
 
-## Optional S3 backups
+## Back up selected files
 
-S3-compatible storage is optional and is for manual personal backups of selected files. Copy `.localgit-studio.env.example` to `.localgit-studio.env` and set the bucket and region. Use your normal AWS profile or credential provider; do not add access keys to the settings file. The browser does not receive AWS credentials. Git remotes remain the collaboration mechanism.
-
-## Safety notes
-
-- The app requires an explicit `--repo` or `--root` and listens on `127.0.0.1`.
-- Do not expose the local server through a tunnel or reverse proxy.
-- Keep real `.env` files, keys, and tokens out of Git.
-- Review changes before staging, committing, or pushing.
-
-For runtime and data-flow details, see [architecture.md](architecture.md). For the project overview and checks, see the [README](../README.md).
+See [S3 backup and restore](s3-backup.md) for safe setup and a walkthrough. Backup is optional and separate from Git collaboration. If a restore reports manual recovery, follow the [recovery guide](recovery.md) before taking another action.

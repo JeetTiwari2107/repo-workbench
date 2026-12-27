@@ -1,6 +1,6 @@
 # Code of Conduct
 
-LocalGit Studio welcomes constructive participation from people with different experience, backgrounds, and perspectives.
+Repo Workbench welcomes constructive participation from people with different experience, backgrounds, and perspectives.
 
 Participants are expected to be respectful, considerate, and focused on the work. Harassment, discrimination, threats, doxxing, and sustained disruptive behavior are not acceptable.
 

@@ -30,7 +30,7 @@ async function startLocalGitStudio() {
   const workspace = await resolveWorkspaceSelection(selection);
   const app = createApp({ workspace });
   const server = app.listen(config.port, config.host, () => {
-    console.log(`LocalGit Studio ready at http://${config.host}:${config.port} (${workspace.mode}: ${workspace.root.split(/[\\/]/).filter(Boolean).at(-1) || 'root folder'})`);
+    console.log(`Repo Workbench ready at http://${config.host}:${config.port} (${workspace.mode}: ${workspace.root.split(/[\\/]/).filter(Boolean).at(-1) || 'root folder'})`);
   });
   const stop = () => server.close(() => process.exit(0));
   process.once('SIGINT', stop);
@@ -38,6 +38,6 @@ async function startLocalGitStudio() {
 }
 
 startLocalGitStudio().catch((error) => {
-  console.error(`LocalGit Studio could not start: ${error.message}`);
+  console.error(`Repo Workbench could not start: ${error.message}`);
   process.exitCode = 1;
 });

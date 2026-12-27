@@ -1,22 +1,27 @@
 # Architecture
 
-LocalGit Studio is a single-machine developer tool. Its public GitHub Pages site is static HTML and CSS; the site does not run the editor or receive local repository data.
+Repo Workbench runs as a single-machine Git interface. The repository remains an ordinary working tree. The root project page is static and does not load the API or process repository files.
 
-## Runtime
+| Layer | Responsibility |
+| --- | --- |
+| `frontend/` | React interface, built with Vite. It shows repository and branch controls, status, diffs, history, and optional S3 flows. |
+| `backend/src/app.js` | Express API and production static serving. It listens on `127.0.0.1`, checks local Host and Origin headers, rate-limits API traffic, and uses a per-process CSRF token for mutations. |
+| `backend/src/workspace/` | Resolves the explicit repository or root selection, validates project-relative paths, manages trust and mutation serialization, and scopes status snapshots by repository identity and trust. |
+| `backend/src/git/` | Runs bounded Git subprocesses with argument lists. Git provides repository state and carries out approved Git actions. |
+| `backend/src/storage/` | Streams manual backups and restores. Stores per-repository association metadata locally and file manifests and objects in the configured bucket. |
 
-- The React interface in `frontend/` is built with Vite.
-- The Node.js API in `backend/` binds to `127.0.0.1` and serves the production UI after a build.
-- Startup requires one explicit `--repo <path>` or `--root <path>` selection. A repository selection limits access to that repository; a root selection allows repositories beneath that folder.
-- The installed Git executable remains authoritative for repository state and remote operations.
-- S3-compatible storage is optional. It is used only for manual, user-selected personal backups; Git remotes remain the collaboration mechanism.
+## Git flow
 
-## Boundaries
+In repository mode, one selected repository is available. In root mode, choose a repository discovered beneath the selected folder. Repository paths and Git metadata are revalidated. The app supports ordinary in-tree Git metadata and rejects paths that escape the selected scope.
 
-- The API rejects non-local Host/Origin requests, limits API traffic to 300 requests per minute per local client, uses a per-process CSRF token for mutations, bounds input and Git output, and provides a fixed Git operation set without shell execution.
-- Workspace paths are resolved within the selected root; traversal and symlink escapes are rejected.
-- AWS credentials stay in the local process through the AWS SDK provider chain. They are not sent to the browser or written into backup manifests.
-- Restore previews hash selected files and require an explicit confirmation before replacing a changed local file.
+Trust is held in memory for the active server session and scoped to repository identity. Before trust, the interface can show inspection metadata such as branch and history. Full working-tree status, diffs and Git mutations require trust. Trusted Git configuration can run local programs. Git writes are serialized per repository. The commit preview binds the reviewed staged state, and the push controls show the configured destination. Pull accepts fast-forward updates only.
 
-## Development and verification
+Status refreshes are advisory snapshots of the working tree. The server checks repository identity and trust before returning a status result. Concurrent writes or invalidated reads can produce a conflict instead of returning stale data. The interface pauses writes when status is stale and offers another read. A connection retry does not replay an interrupted mutation.
 
-Run `npm run setup` once, then start a workspace with `npm run dev -- --repo <path>` or `npm run dev -- --root <path>`. Use `npm test` for backend tests and `npm run build` for the production frontend. GitHub Actions also run dependency audits, secret scanning, and CodeQL.
+## Optional backup flow
+
+The browser sends user-selected relative paths to the loopback API. The backend reads files and accesses the bucket through the AWS SDK. The browser receives configuration status and preview or manifest information. Bucket credentials and provider tokens remain with the local process.
+
+Backup streams selected files into staging objects, verifies byte count and SHA-256 against the preview, then copies verified data into hash-keyed objects. The app conditionally updates the current snapshot manifest using the prior ETag or an absence condition. Restore first stages and checks the selected objects against that manifest. It revalidates destination files, requires precise overwrite confirmation, and attempts rollback if an installation step fails.
+
+See [S3 backup and restore](s3-backup.md) for provider assumptions and [restore recovery](recovery.md) for manual recovery steps.

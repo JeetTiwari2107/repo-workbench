@@ -1,10 +1,10 @@
-# Contributing to LocalGit Studio
+# Contributing to Repo Workbench
 
-Thank you for your interest in contributing. This repository contains LocalGit Studio and a structured collection of standalone projects.
+Thank you for your interest in contributing. This repository contains Repo Workbench and a structured collection of standalone projects.
 
 ## Ways to contribute
 
-1. Improve LocalGit Studio at the repository root.
+1. Improve Repo Workbench at the repository root.
 2. Add or improve a standalone project under [`projects/<project-name>/`](./projects/README.md).
 3. Report bugs or suggest features using the templates in `.github/ISSUE_TEMPLATE/`.
 

@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { execFileSync } from 'node:child_process';
 import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
@@ -27,12 +28,12 @@ test('repo mode requires a Git repository', async (t) => {
   t.after(() => rm(parent, { recursive: true, force: true }));
   await assert.rejects(resolveWorkspaceSelection({ mode: 'repo', path: parent }), /Git repository/i);
   const gitDir = path.join(parent, '.git');
-  await mkdir(gitDir);
+  execFileSync('git', ['init', '--quiet', parent]);
   const result = await resolveWorkspaceSelection({ mode: 'repo', path: parent });
   assert.equal(result.root, await (await import('node:fs/promises')).realpath(parent));
   await rm(gitDir, { recursive: true, force: true });
   await writeFile(path.join(parent, '.git'), 'gitdir: .git/worktrees/example\n');
-  assert.equal((await resolveWorkspaceSelection({ mode: 'repo', path: parent })).mode, 'repo');
+  await assert.rejects(resolveWorkspaceSelection({ mode: 'repo', path: parent }), /local metadata/);
 });
 
 test('invalid and non-directory selections are rejected', async (t) => {

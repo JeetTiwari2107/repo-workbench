@@ -10,6 +10,7 @@ frontend/dist/
 coverage/
 backend/test/helpers/.tmp-localgit-fixture-*/
 release-artifacts/
+artifacts/
 *.log
 
 # Environment files and local application settings

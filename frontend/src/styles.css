@@ -4,3 +4,148 @@
 
 .new-branch{display:flex;align-items:center;gap:5px}.new-branch input{width:110px;border:1px solid #e2e8ef;background:#fbfcfd;border-radius:6px;padding:8px;font-size:11px;outline:none}.new-branch input:focus{border-color:#80b7e8}.backup-workspace{display:grid;gap:14px}.backup-panel{padding:18px 21px;min-height:0;align-items:center}.backup-panel h2{margin:0}.backup-panel .backup-intro>p:not(.eyebrow){margin:7px 0;color:#738195;font-size:11px}.config-state{display:flex;gap:7px;align-items:center;font-size:10px!important;margin:8px 0 0!important}.config-state code{font:10px 'IBM Plex Mono',monospace;color:#43566a}.backup-columns{display:grid;grid-template-columns:1fr 1fr;gap:14px}.backup-card{overflow:hidden}.backup-card-body{padding:13px 15px;display:grid;gap:11px}.backup-path-form{display:flex;gap:7px}.backup-path-form input{min-width:0;flex:1;border:1px solid #dfe6ed;border-radius:6px;padding:9px 10px;font-size:11px;outline:none}.backup-path-form input:focus{border-color:#80b7e8}.backup-path-form .button{padding:7px 12px}.selected-paths,.manifest-list{display:grid;gap:5px;max-height:140px;overflow:auto}.selected-path{display:flex;justify-content:space-between;align-items:center;gap:8px;padding:6px 8px;border-radius:5px;background:#f5f8fa}.selected-path code,.preview-file code,.manifest-item code,.restore-file code{font:10px 'IBM Plex Mono',monospace;overflow-wrap:anywhere;color:#3c5066}.selected-path button{border:0;background:transparent;color:#8390a0;font-size:15px;cursor:pointer}.preview-box{display:grid;gap:9px;padding:11px;background:#f6f9fb;border:1px solid #e7edf2;border-radius:6px}.preview-box>strong{font-size:11px;color:#3c5066}.preview-file{display:flex;justify-content:space-between;gap:10px;font-size:9px;color:#8290a0}.preview-file span{white-space:nowrap}.preview-box>.button{justify-self:start}.small-hint{font-size:9px;line-height:1.6;margin:0}.manifest-item{display:flex;align-items:flex-start;gap:9px;border-bottom:1px solid #eff2f5;padding:7px 3px;cursor:pointer}.manifest-item>input,.overwrite-confirm input{width:14px;height:14px;margin:1px 0 0;accent-color:#1976d2;flex:none}.manifest-item>span{display:grid;gap:4px;min-width:0}.manifest-item small{font-size:9px;color:#8995a3}.backup-card-body>.button{justify-self:start}.center-muted.compact{min-height:50px;padding:12px;font-size:10px}.restore-file{display:grid;gap:7px;padding:7px 0;border-bottom:1px solid #e9eef3}.restore-file>div{display:flex;justify-content:space-between;gap:8px;align-items:center}.restore-file>div>span{font-size:9px;color:#8794a4;white-space:nowrap}.overwrite-confirm{display:flex;align-items:center;gap:7px;font-size:9px;color:#8b5b2a}.s3-footnote{font-size:9px;margin:0}.hint.small-hint{color:#8c98a6}
 @media(max-width:850px){.backup-columns{grid-template-columns:1fr}.new-branch{flex:1}.new-branch input{flex:1;min-width:70px}}
+
+/* Keep the active Git context visible and the diff inside its own panel. */
+:root, body { background: #f6f5f2; }
+.main { padding-top: 24px; }
+.intro { align-items: center; margin-bottom: 18px; }
+.intro h1 { font-size: clamp(25px, 3vw, 34px); }
+.toolbar { flex-wrap: wrap; }
+.toolbar-note { flex-basis: 100%; margin: 0; color: #42556a; overflow-wrap: anywhere; font-size: 13px; }
+.repository-select > div { display: grid; gap: 4px; min-width: 0; }
+.repository-select input, .history-panel input, .remote-actions select {
+  border: 1px solid #bac8d6;
+  border-radius: 6px;
+  color: #172231;
+  background: #fff;
+  min-height: 36px;
+  min-width: 0;
+  padding: 6px 8px;
+  max-width: 100%;
+}
+.repository-select select, .branch-control select { max-width: 100%; }
+.remote-actions { flex-wrap: wrap; }
+.button, .icon-button, .tabs button { min-height: 36px; }
+button:focus-visible, input:focus-visible, select:focus-visible, summary:focus-visible, a:focus-visible {
+  outline: 2px solid #005db7;
+  outline-offset: 2px;
+}
+.file-row { display: grid; grid-template-columns: 22px minmax(0, 1fr); align-items: center; }
+.file-row > input { width: 17px; height: 17px; margin: 0 3px; accent-color: #005db7; }
+.file-row > button { min-width: 0; }
+.diff-switch { display: flex; gap: 8px; flex-wrap: wrap; padding: 8px 12px; }
+.diff-switch [aria-pressed="true"] { background: #e0edff; color: #114c85; }
+.diff-heading strong, .history-item strong, .config-state code { overflow-wrap: anywhere; }
+.diff-panel, .diff-content, .history-panel, .backup-columns > * { min-width: 0; }
+.commit-form details { color: #344a60; font-size: 13px; overflow-wrap: anywhere; }
+.banner p { margin: 0 0 8px; }
+.hint, .lede, .file-kind, .preview-file, .manifest-item small, .restore-file > div > span { color: #47596e; }
+@media (max-width: 768px) {
+  .repository-select, .remote-actions { flex-basis: 100%; margin-left: 0; }
+  .remote-actions select { flex: 1; }
+  .button, .icon-button, .tabs button, .file-row > button { min-height: 44px; }
+  .intro { align-items: flex-start; }
+  .topbar { position: static; }
+}
+@media (max-width: 390px) {
+  .topbar-right .local-indicator { display: none; }
+  .preview-file, .restore-file > div { flex-wrap: wrap; }
+  .new-branch { flex-basis: 100%; }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; }
+}
+
+/* Quiet, shared surfaces for the workspace and connection states. */
+:root {
+  --workbench-canvas: #f3f5f6;
+  --workbench-surface: #ffffff;
+  --workbench-line: #dae2e8;
+  --workbench-text-muted: #4b5d6d;
+  --workbench-ink: #172b39;
+  --workbench-accent: #17615d;
+  --workbench-accent-surface: #e8f4f1;
+  --workbench-gutter: clamp(14px, 3vw, 32px);
+}
+body { background: var(--workbench-canvas); }
+.topbar { gap: 16px; background: var(--workbench-surface); }
+.brand { flex: none; }
+.brand-mark { display: block; width: 32px; height: 32px; background: transparent; }
+.topbar-right { min-width: 0; }
+.workspace-label { min-width: 0; }
+.main { padding-inline: var(--workbench-gutter); }
+.intro { margin-bottom: 24px; }
+.intro-note {
+  background: transparent;
+  border-radius: 0;
+  border-color: var(--workbench-line);
+  color: var(--workbench-text-muted);
+}
+.panel { border-color: var(--workbench-line); border-radius: 12px; box-shadow: none; }
+.toolbar {
+  min-height: 58px;
+  gap: 8px 16px;
+  padding: 9px 14px;
+  border-radius: 10px;
+}
+.repository-select { min-width: min(160px, 100%); }
+.repository-select strong {
+  font-size: 16px;
+  line-height: 1.25;
+  font-weight: 750;
+  color: var(--workbench-ink);
+  overflow-wrap: anywhere;
+}
+.repository-select small { color: var(--workbench-text-muted); overflow-wrap: anywhere; }
+.repo-icon {
+  flex: none;
+  background: var(--workbench-accent-surface);
+  color: var(--workbench-accent);
+}
+.working-tree-heading h2 {
+  margin: 0;
+  color: var(--workbench-ink);
+  font-size: 17px;
+  font-weight: 750;
+  line-height: 1.25;
+}
+.working-tree-heading span { color: var(--workbench-text-muted); }
+.tabs button.active { color: var(--workbench-accent); }
+.tabs button.active::after { background: var(--workbench-accent); }
+.working-tree-heading .icon-button:hover:not(:disabled),
+.connection-notice .button:hover:not(:disabled) {
+  color: var(--workbench-accent);
+  background: var(--workbench-accent-surface);
+}
+.workspace-footer span:last-child { font-weight: 650; }
+.toolbar .branch-control { background: #f1f4f6; border: 0; }
+.change-layout, .backup-columns { gap: 16px; }
+.panel-heading, .file-row, .history-item { border-color: #e8edf0; }
+.diff-code, .preview-box { background: #f4f6f8; border: 0; }
+.backup-panel .hint { background: transparent; padding-inline: 0; }
+.workspace-footer { color: var(--workbench-text-muted); }
+.connection-notice {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px 20px;
+  padding: 14px 16px;
+  margin-bottom: 16px;
+  color: #6a330d;
+  background: #fff4e5;
+  border-inline-start: 3px solid #a85a21;
+  border-radius: 8px;
+}
+.connection-copy { flex: 1 1 230px; min-width: 0; }
+.connection-copy strong { display: block; font-size: 14px; line-height: 1.4; }
+.connection-copy p { margin: 4px 0 0; font-size: 13px; line-height: 1.55; overflow-wrap: anywhere; }
+.connection-notice button { flex: none; }
+.connection-notice[aria-busy="true"] { border-inline-start-color: var(--workbench-accent); }
+@media (max-width: 650px) {
+  .topbar { padding-inline: var(--workbench-gutter); }
+  .topbar-right .local-indicator { display: none; }
+  .intro-note { padding-block: 4px; }
+  .branch-control, .new-branch { min-width: 0; }
+  .toolbar { padding-inline: 12px; }
+}

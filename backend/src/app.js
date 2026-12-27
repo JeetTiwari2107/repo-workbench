@@ -7,6 +7,7 @@ import { createWorkspaceRouter } from './routes/workspaces.js';
 import { createBackupRouter } from './routes/backups.js';
 import { createBackupService } from './storage/backup-service.js';
 import { createS3Client, getS3Config } from './storage/s3-client.js';
+import { workspaceOperations } from './workspace/operations.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const frontendBuild = path.resolve(here, '../../frontend/dist');
@@ -61,7 +62,7 @@ export function createCsrfToken() {
 }
 
 export function hasValidCsrfToken(candidate, expected) {
-  if (typeof candidate !== 'string' || candidate.length !== expected.length) return false;
+  if (typeof candidate !== 'string' || !/^[A-Za-z0-9_-]+$/.test(candidate) || candidate.length !== expected.length) return false;
   return timingSafeEqual(Buffer.from(candidate), Buffer.from(expected));
 }
 
@@ -104,8 +105,8 @@ export function createApp({ workspace, csrfToken = createCsrfToken(), apiRateLim
     message: { error: 'LOCAL_REQUEST_RATE_LIMIT' },
   }));
   app.use(createConcurrencyGuard());
-  app.use((req, res, next) => {
-    if (req.path.startsWith('/api/') && mutationMethods.has(req.method) && !hasValidCsrfToken(req.get('x-localgit-csrf'), csrfToken)) {
+  app.use('/api', (req, res, next) => {
+    if (mutationMethods.has(req.method) && !hasValidCsrfToken(req.get('x-localgit-csrf'), csrfToken)) {
       return res.status(403).json({ error: 'CSRF_TOKEN_REQUIRED' });
     }
     next();
@@ -124,19 +125,22 @@ export function createApp({ workspace, csrfToken = createCsrfToken(), apiRateLim
     res.set('Cache-Control', 'no-store');
     next();
   });
-  app.use('/api/workspace', createWorkspaceRouter(workspace));
-  app.use('/api/backups', createBackupRouter(workspace, backupService));
+  const operations = workspaceOperations();
+  app.use('/api/workspace', createWorkspaceRouter(workspace, operations));
+  app.use('/api/backups', createBackupRouter(workspace, backupService, operations));
   app.use('/api', (_req, res) => res.status(404).json({ error: 'NOT_FOUND' }));
   app.use(express.static(frontendBuild, { dotfiles: 'deny', index: false, maxAge: '1h', fallthrough: true }));
   app.get(/.*/, (req, res, next) => {
-    if (!req.accepts('html') || req.path.startsWith('/api/')) return next();
-    res.sendFile(path.join(frontendBuild, 'index.html'), (error) => error && next(error));
+    if (!req.accepts('html')) return next();
+    res.sendFile('index.html', { root: frontendBuild, dotfiles: 'deny' }, (error) => error && next(error));
   });
 
   app.use((error, _req, res, next) => {
     if (res.headersSent) return next(error);
     const status = Number.isInteger(error.status) && error.status >= 400 && error.status <= 599 ? error.status : 400;
-    const message = status >= 500 ? 'The local operation failed.' : error.message || 'The request is invalid.';
+    const message = error.syscall || (status >= 500 && !error.status)
+      ? 'The local operation failed.' : error.message || 'The request is invalid.';
+    if (status === 429) res.set('Retry-After', '5');
     res.status(status).json({ error: status === 413 ? 'REQUEST_TOO_LARGE' : 'LOCAL_OPERATION_FAILED', message, ...(error.details ? { details: error.details } : {}) });
   });
   return app;

@@ -1,5 +1,5 @@
 name: Bug report
-description: Report a reproducible problem in LocalGit Studio.
+description: Report a reproducible problem in Repo Workbench.
 title: "[Bug]: "
 labels: [bug]
 body:

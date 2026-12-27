@@ -1,6 +1,6 @@
 # Security policy
 
-LocalGit Studio is designed to run on the developer's machine and bind only to the loopback interface. It is not intended to be exposed to a LAN or the public internet.
+Repo Workbench is designed to run on the developer's machine and bind only to the loopback interface. It is not intended to be exposed to a LAN or the public internet.
 
 ## Supported versions
 

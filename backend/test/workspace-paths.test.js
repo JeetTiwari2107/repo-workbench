@@ -1,9 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, rm, symlink } from 'node:fs/promises';
+import { mkdtemp, mkdir, rm, symlink, writeFile } from 'node:fs/promises';
+import { execFileSync } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
-import { resolveRepoPath } from '../src/workspace/paths.js';
+import { resolveRepoPath, resolveSelectedRepository } from '../src/workspace/paths.js';
 
 test('repo resolution rejects traversal and absolute paths', async (t) => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'localgit-paths-'));
@@ -18,10 +19,19 @@ test('repo resolution rejects traversal and absolute paths', async (t) => {
 test('repo resolution allows only a Git repo below the selected root', async (t) => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'localgit-paths-'));
   t.after(() => rm(root, { recursive: true, force: true }));
-  await mkdir(path.join(root, 'nested', 'repo', '.git'), { recursive: true });
+  const directory = path.join(root, 'nested', 'repo');
+  await mkdir(directory, { recursive: true });
+  execFileSync('git', ['init', '--quiet', directory]);
   const result = await resolveRepoPath(root, 'nested/repo');
   assert.equal(result, await (await import('node:fs/promises')).realpath(path.join(root, 'nested', 'repo')));
   await assert.rejects(resolveRepoPath(root, 'nested'), /Git repository/i);
+  await assert.rejects(async () => resolveSelectedRepository({ root, mode: 'repo' }, 'nested/repo'), /only allows/);
+  const linked = path.join(root, 'linked');
+  await mkdir(linked);
+  await writeFile(path.join(linked, '.git'), `gitdir: ${path.join(directory, '.git')}\n`);
+  await assert.rejects(resolveRepoPath(root, 'linked'), /local metadata/);
+  await writeFile(path.join(directory, '.git', 'commondir'), `${path.join(root, 'linked')}\n`);
+  await assert.rejects(resolveRepoPath(root, 'nested/repo'), /metadata/);
 });
 
 test('repo resolution rejects a symlink that escapes the selected root', async (t) => {

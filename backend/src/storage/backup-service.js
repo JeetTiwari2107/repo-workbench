@@ -1,11 +1,12 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { createReadStream, createWriteStream } from 'node:fs';
-import { chmod, copyFile, lstat, mkdir, readFile, realpath, rename, rmdir, unlink, writeFile } from 'node:fs/promises';
+import { constants, createReadStream, createWriteStream } from 'node:fs';
+import { chmod, copyFile, link, lstat, mkdir, mkdtemp, readFile, realpath, rename, rmdir, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { CopyObjectCommand, DeleteObjectCommand, GetObjectCommand, PutObjectCommand } from '@aws-sdk/client-s3';
-import { resolveWorkspaceFile } from '../workspace/paths.js';
+import { repositoryIdentity, resolveWorkspaceFile } from '../workspace/paths.js';
+import { isPrivatePath } from '../workspace/file-policy.js';
 import { createS3Client } from './s3-client.js';
 
 const manifestVersion = 1;
@@ -14,7 +15,6 @@ const maximumBackupBytes = 5 * 1024 * 1024 * 1024;
 const maximumSelectedFiles = 50;
 const previewLifetimeMs = 10 * 60 * 1000;
 const maximumManifestBytes = 2 * 1024 * 1024;
-const sensitiveDirectoryNames = new Set(['.aws', '.ssh', '.local', '.docker', '.kube', '.gnupg', '.config', 'node_modules', 'credentials']);
 
 function isWithin(root, target) {
   const relative = path.relative(root, target);
@@ -25,15 +25,6 @@ function statusError(message, status = 400, details) {
   return Object.assign(new Error(message), { status, ...(details ? { details } : {}) });
 }
 
-function isSensitivePath(relativePath) {
-  const parts = relativePath.toLowerCase().split('/');
-  const name = parts.at(-1) || '';
-  return parts.some((part) => sensitiveDirectoryNames.has(part))
-    || name === '.env' || name.startsWith('.env.') || name === 'credentials'
-    || ['id_rsa', 'id_ed25519', 'id_ecdsa', 'id_dsa', 'id_ecdsa_sk', 'id_ed25519_sk', '.npmrc', '.pypirc', '.netrc', '.git-credentials', 'credentials.json', 'service-account.json', 'kubeconfig'].includes(name)
-    || ['.pem', '.key', '.p12', '.pfx'].some((suffix) => name.endsWith(suffix));
-}
-
 function validateRelativePath(value) {
   if (typeof value !== 'string' || value.length === 0 || value.includes('\0') || path.isAbsolute(value) || path.win32.isAbsolute(value)) {
     throw statusError('Select a repository-relative file path.');
@@ -42,7 +33,7 @@ function validateRelativePath(value) {
   if (parts.some((part) => part === '..')) throw statusError('File path traversal is not allowed.');
   const normalized = parts.filter((part) => part && part !== '.').join('/');
   if (!normalized) throw statusError('A file path is required.');
-  if (isSensitivePath(normalized)) throw statusError('This path may contain credentials or local settings and cannot be backed up.');
+  if (isPrivatePath(normalized)) throw statusError('This path may contain credentials or local settings and cannot be backed up.');
   return normalized;
 }
 
@@ -71,10 +62,9 @@ async function safeFileDetails(repoRoot, relativePath, allowMissing = false) {
   }
 }
 
-async function ensureParentDirectories(repoRoot, relativePath) {
+async function ensureParentDirectories(repoRoot, relativePath, created) {
   const root = await realpath(repoRoot);
   const parts = relativePath.split('/').slice(0, -1);
-  const created = [];
   let current = root;
   for (const part of parts) {
     current = path.join(current, part);
@@ -96,7 +86,6 @@ async function ensureParentDirectories(repoRoot, relativePath) {
     const canonical = await realpath(current);
     if (!isWithin(root, canonical)) throw statusError('Restore path resolves outside the selected repository.', 400);
   }
-  return created;
 }
 
 async function repositoryMetadataPaths(repoPath, create) {
@@ -115,7 +104,7 @@ async function repositoryMetadataPaths(repoPath, create) {
     if (details.isSymbolicLink() || !details.isDirectory()) throw statusError('Local backup metadata path is not a directory.');
   } catch (error) {
     if (error.code !== 'ENOENT') throw error;
-    if (create) await mkdir(metadataDirectory);
+    if (create) await mkdir(metadataDirectory).catch((mkdirError) => { if (mkdirError.code !== 'EEXIST') throw mkdirError; });
     else return { root, metadataDirectory, sidecar: path.join(metadataDirectory, 'backup.json'), exists: false };
   }
   const canonicalMetadata = await realpath(metadataDirectory);
@@ -143,7 +132,14 @@ async function readRepositoryMetadata(repoPath, config, create = false) {
     const metadata = { version: manifestVersion, repositoryId: randomUUID(), bucket: config.bucket, prefix: config.prefix };
     const temporary = `${paths.sidecar}.${randomUUID()}.tmp`;
     await writeFile(temporary, JSON.stringify(metadata), { flag: 'wx', mode: 0o600 });
-    await rename(temporary, paths.sidecar);
+    try {
+      await link(temporary, paths.sidecar);
+    } catch (linkError) {
+      if (linkError.code !== 'EEXIST') throw linkError;
+      return readRepositoryMetadata(repoPath, config);
+    } finally {
+      await unlink(temporary);
+    }
     return { ...paths, repositoryId: metadata.repositoryId };
   }
 }
@@ -159,12 +155,14 @@ function isMissingObject(error) {
 function safeS3Error(error) {
   if (error?.name === 'AbortError' || error?.name === 'TimeoutError') return statusError('S3 request timed out. Check the endpoint and try again.', 504);
   if (error?.name === 'AccessDenied' || error?.$metadata?.httpStatusCode === 403) return statusError('S3 access was denied. Check the bucket permissions and credential profile.', 502);
+  if ([409, 412].includes(error?.$metadata?.httpStatusCode)) return statusError('The remote manifest changed. Refresh the backup list and preview again.', 409);
   return statusError('S3 backup failed. Check the bucket, endpoint, and credential profile.', 502);
 }
 
-async function send(client, command, { allowMissing = false } = {}) {
+async function send(client, command, { allowMissing = false, signal } = {}) {
   try {
-    return await client.send(command, { abortSignal: AbortSignal.timeout(30_000) });
+    const timeout = AbortSignal.timeout(30_000);
+    return await client.send(command, { abortSignal: signal ? AbortSignal.any([signal, timeout]) : timeout });
   } catch (error) {
     if (allowMissing && isMissingObject(error)) return null;
     throw safeS3Error(error);
@@ -176,11 +174,13 @@ async function streamToBuffer(body, maximumBytes) {
   let length = 0;
   if (!body) return Buffer.alloc(0);
   const stream = body instanceof Readable || typeof body[Symbol.asyncIterator] === 'function' ? body : Readable.from([body]);
-  for await (const chunk of stream) {
-    length += chunk.length;
-    if (length > maximumBytes) throw statusError('S3 manifest is too large or malformed.', 502);
-    chunks.push(Buffer.from(chunk));
-  }
+  await pipeline(stream, async (source) => {
+    for await (const chunk of source) {
+      length += chunk.length;
+      if (length > maximumBytes) throw statusError('S3 manifest is too large or malformed.', 502);
+      chunks.push(Buffer.from(chunk));
+    }
+  }, { signal: AbortSignal.timeout(30_000) });
   return Buffer.concat(chunks);
 }
 
@@ -208,7 +208,8 @@ function validateManifest(manifest, repositoryId, prefix) {
   return { version: manifestVersion, repositoryId, updatedAt: String(manifest.updatedAt || ''), files };
 }
 
-export function createBackupService({ config, client = createS3Client(config), configError = false }) {
+export function createBackupService({ config, client = createS3Client(config), configError = false,
+  restoreFiles = { copyFile, link, rename, unlink } }) {
   const previews = new Map();
   let activeTransfers = 0;
   const activeRepositories = new Set();
@@ -247,15 +248,18 @@ export function createBackupService({ config, client = createS3Client(config), c
   }
 
   async function readManifestRecords(repoPath, metadata) {
-    if (!metadata) return { version: manifestVersion, repositoryId: null, updatedAt: '', files: [] };
+    if (!metadata) return { version: manifestVersion, repositoryId: null, updatedAt: '', files: [], etag: null };
     const prefix = repositoryPrefix(config, metadata.repositoryId);
     const key = `${prefix}/manifest.json`;
     const response = await send(client, new GetObjectCommand({ Bucket: config.bucket, Key: key }), { allowMissing: true });
-    if (!response) return { version: manifestVersion, repositoryId: metadata.repositoryId, updatedAt: '', files: [] };
-    if (response.ContentLength > maximumManifestBytes) throw statusError('S3 manifest is too large or malformed.', 502);
+    if (!response) return { version: manifestVersion, repositoryId: metadata.repositoryId, updatedAt: '', files: [], etag: null };
+    if (response.ContentLength > maximumManifestBytes) {
+      response.Body?.destroy?.();
+      throw statusError('S3 manifest is too large or malformed.', 502);
+    }
     try {
       const json = JSON.parse((await streamToBuffer(response.Body, maximumManifestBytes)).toString('utf8'));
-      return validateManifest(json, metadata.repositoryId, prefix);
+      return { ...validateManifest(json, metadata.repositoryId, prefix), etag: response.ETag || '' };
     } catch (error) {
       if (error.status) throw error;
       throw statusError('S3 manifest could not be read. It was not applied.', 502);
@@ -291,12 +295,12 @@ export function createBackupService({ config, client = createS3Client(config), c
       if (totalBytes > maximumBackupBytes) throw statusError('A single backup selection is limited to 5 GiB.', 413);
       items.push({ ...details, size: digest.size, sha256: digest.sha256, mode: details.mode });
     }
-    const previewId = savePreview({ type: 'backup', root, items });
+    const previewId = savePreview({ type: 'backup', root, items, identity: await repositoryIdentity(root) });
     return { previewId, files: items.map(({ relativePath, size, sha256 }) => ({ path: relativePath, size, sha256 })), totalBytes };
   }
 
   async function uploadVerifiedObject(repoPath, item, key) {
-    const before = await lstat(item.absolutePath);
+    const before = await safeFileDetails(repoPath, item.relativePath);
     const firstDigest = await digestFile(item.absolutePath);
     if (firstDigest.sha256 !== item.sha256 || firstDigest.size !== item.size || before.mtimeMs !== item.mtimeMs) {
       throw statusError('A selected file changed after preview. Create a new backup preview.', 409);
@@ -312,29 +316,29 @@ export function createBackupService({ config, client = createS3Client(config), c
       },
     });
     const source = createReadStream(item.absolutePath);
-    source.pipe(transform);
-    try {
-      await send(client, new PutObjectCommand({
+    const controller = new AbortController();
+    const stream = pipeline(source, transform, { signal: controller.signal });
+    const upload = send(client, new PutObjectCommand({
         Bucket: config.bucket,
         Key: stagingKey,
         Body: transform,
         ContentLength: item.size,
         ContentType: 'application/octet-stream',
         Metadata: { sha256: item.sha256 },
-      }));
-    } catch (error) {
-      source.destroy();
-      transform.destroy();
-      await send(client, new DeleteObjectCommand({ Bucket: config.bucket, Key: stagingKey })).catch(() => {});
-      throw error;
-    }
-    const digest = hash.digest('hex');
-    const after = await lstat(item.absolutePath);
-    if (uploadedBytes !== item.size || digest !== item.sha256 || after.size !== item.size || after.mtimeMs !== item.mtimeMs) {
-      await send(client, new DeleteObjectCommand({ Bucket: config.bucket, Key: stagingKey })).catch(() => {});
-      throw statusError('A selected file changed during backup. No manifest entry was published. Preview again.', 409);
-    }
+    }), { signal: controller.signal });
     try {
+      try {
+        await Promise.all([stream, upload]);
+      } catch (error) {
+        // A downstream upload failure can destroy the source pipeline first.
+        if (Number.isInteger(error?.status)) throw error;
+        throw safeS3Error(error);
+      }
+      const digest = hash.digest('hex');
+      const after = await safeFileDetails(repoPath, item.relativePath);
+      if (uploadedBytes !== item.size || digest !== item.sha256 || after.size !== item.size || after.mtimeMs !== item.mtimeMs) {
+        throw statusError('A selected file changed during backup. No manifest entry was published. Preview again.', 409);
+      }
       const copySource = `${config.bucket}/${stagingKey.split('/').map(encodeURIComponent).join('/')}`;
       await send(client, new CopyObjectCommand({
         Bucket: config.bucket,
@@ -345,12 +349,13 @@ export function createBackupService({ config, client = createS3Client(config), c
         Metadata: { sha256: item.sha256 },
       }));
     } finally {
+      controller.abort();
+      await Promise.allSettled([stream, upload]);
       await send(client, new DeleteObjectCommand({ Bucket: config.bucket, Key: stagingKey })).catch(() => {});
     }
   }
 
-  async function publishManifest(metadata, current, replacements) {
-    const prefix = repositoryPrefix(config, metadata.repositoryId);
+  function prepareManifest(metadata, current, replacements) {
     const files = new Map(current.files.map((file) => [file.path, file]));
     for (const file of replacements) files.set(file.path, file);
     const manifest = {
@@ -360,29 +365,40 @@ export function createBackupService({ config, client = createS3Client(config), c
       files: [...files.values()].sort((a, b) => a.path.localeCompare(b.path)),
     };
     const body = Buffer.from(JSON.stringify(manifest));
+    if (manifest.files.length > 5000 || body.length > maximumManifestBytes) throw statusError('The backup manifest would exceed its storage limit.', 413);
+    return body;
+  }
+
+  async function publishManifest(metadata, current, body) {
+    const prefix = repositoryPrefix(config, metadata.repositoryId);
     const versionKey = `${prefix}/manifest-versions/${Date.now()}-${randomUUID()}.json`;
-    await send(client, new PutObjectCommand({ Bucket: config.bucket, Key: versionKey, Body: body, ContentLength: body.length, ContentType: 'application/json' }));
-    await send(client, new PutObjectCommand({ Bucket: config.bucket, Key: `${prefix}/manifest.json`, Body: body, ContentLength: body.length, ContentType: 'application/json' }));
+    const object = { Bucket: config.bucket, Body: body, ContentLength: body.length, ContentType: 'application/json' };
+    await send(client, new PutObjectCommand({ ...object, Key: versionKey, IfNoneMatch: '*' }));
+    await send(client, new PutObjectCommand({ ...object, Key: `${prefix}/manifest.json`,
+      ...(current.etag ? { IfMatch: current.etag } : { IfNoneMatch: '*' }) }));
   }
 
   async function backup(previewId, repoPath) {
     requireConfigured();
     const root = await realpath(repoPath);
     const preview = getPreview(previewId, root, 'backup');
+    if (preview.identity !== await repositoryIdentity(root)) throw statusError('The repository changed after preview. Create a new preview.', 409);
     if (preview.inProgress) throw statusError('This backup preview is already being used.', 409);
     const releaseTransfer = beginTransfer(root);
     preview.inProgress = true;
     try {
       const metadata = await readRepositoryMetadata(root, config, true);
       const current = await readManifestRecords(root, metadata);
+      if (current.etag === '') throw statusError('The S3 endpoint did not provide an ETag for conditional backup writes.', 502);
       const prefix = repositoryPrefix(config, metadata.repositoryId);
-      const changes = [];
-      for (const item of preview.items) {
-        const key = `${prefix}/objects/${item.sha256}`;
-        await uploadVerifiedObject(root, item, key);
-        changes.push({ path: item.relativePath, size: item.size, sha256: item.sha256, mode: item.mode, objectKey: key, updatedAt: new Date().toISOString() });
+      const updatedAt = new Date().toISOString();
+      const changes = preview.items.map((item) => ({ path: item.relativePath, size: item.size, sha256: item.sha256,
+        mode: item.mode, objectKey: `${prefix}/objects/${item.sha256}`, updatedAt }));
+      const manifest = prepareManifest(metadata, current, changes);
+      for (const [index, item] of preview.items.entries()) {
+        await uploadVerifiedObject(root, item, changes[index].objectKey);
       }
-      await publishManifest(metadata, current, changes);
+      await publishManifest(metadata, current, manifest);
       previews.delete(previewId);
       return { backedUp: changes.map(({ path: filePath }) => filePath) };
     } finally {
@@ -420,13 +436,16 @@ export function createBackupService({ config, client = createS3Client(config), c
       }
       items.push({ ...details, stored, currentSha256, overwriteRequired: details.exists && currentSha256 !== stored.sha256 });
     }
-    const previewId = savePreview({ type: 'restore', root, items });
+    const previewId = savePreview({ type: 'restore', root, items, identity: await repositoryIdentity(root) });
     return { previewId, files: items.map((item) => ({ path: item.relativePath, size: item.stored.size, sha256: item.stored.sha256, exists: item.exists, overwriteRequired: item.overwriteRequired })) };
   }
 
   async function downloadVerifiedFile(item, temporaryPath) {
     const response = await send(client, new GetObjectCommand({ Bucket: config.bucket, Key: item.stored.objectKey }));
-    if (response.ContentLength !== undefined && response.ContentLength !== item.stored.size) throw statusError('S3 object size does not match its manifest.', 502);
+    if (response.ContentLength !== undefined && response.ContentLength !== item.stored.size) {
+      response.Body?.destroy?.();
+      throw statusError('S3 object size does not match its manifest.', 502);
+    }
     const hash = createHash('sha256');
     let size = 0;
     const body = response.Body instanceof Readable || typeof response.Body?.[Symbol.asyncIterator] === 'function' ? response.Body : Readable.from([response.Body]);
@@ -438,7 +457,7 @@ export function createBackupService({ config, client = createS3Client(config), c
         callback(null, chunk);
       },
     });
-    await pipeline(body, verifier, createWriteStream(temporaryPath, { flags: 'wx', mode: 0o600 }));
+    await pipeline(body, verifier, createWriteStream(temporaryPath, { flags: 'wx', mode: 0o600 }), { signal: AbortSignal.timeout(30_000) });
     if (size !== item.stored.size || hash.digest('hex') !== item.stored.sha256) throw statusError('S3 object failed its SHA-256 integrity check.', 502);
     await chmod(temporaryPath, item.stored.mode);
   }
@@ -448,8 +467,8 @@ export function createBackupService({ config, client = createS3Client(config), c
     if (!current) throw statusError('A restore path changed after preview. Create a new preview.', 409);
     if (current.exists !== item.exists) throw statusError('A local file appeared or disappeared after preview. Create a new preview.', 409);
     if (current.exists) {
-      const digest = await digestFile(item.absolutePath);
-      if (digest.sha256 !== item.currentSha256) throw statusError('A local file changed after preview. Create a new preview.', 409);
+      const digest = await digestFile(current.absolutePath);
+      if (digest.sha256 !== item.currentSha256 || current.mode !== item.mode) throw statusError('A local file changed after preview. Create a new preview.', 409);
     }
   }
 
@@ -457,6 +476,7 @@ export function createBackupService({ config, client = createS3Client(config), c
     requireConfigured();
     const root = await realpath(repoPath);
     const preview = getPreview(previewId, root, 'restore');
+    if (preview.identity !== await repositoryIdentity(root)) throw statusError('The repository changed after preview. Create a new preview.', 409);
     if (preview.inProgress) throw statusError('This restore preview is already being used.', 409);
     if (!Array.isArray(confirmedOverwritePaths) || confirmedOverwritePaths.some((value) => typeof value !== 'string')) throw statusError('Overwrite confirmation is invalid.');
     const confirmed = new Set(confirmedOverwritePaths);
@@ -471,49 +491,90 @@ export function createBackupService({ config, client = createS3Client(config), c
     const staged = [];
     const committed = [];
     const createdDirectories = [];
-    let restoreSucceeded = false;
+    const recovery = [];
+    let failure;
     try {
       for (const item of preview.items) {
         if (item.exists && item.currentSha256 === item.stored.sha256) continue;
-        createdDirectories.push(...await ensureParentDirectories(root, item.relativePath));
-        const temporaryPath = path.join(path.dirname(item.absolutePath), `.localgit-restore-${randomUUID()}.tmp`);
-        await downloadVerifiedFile(item, temporaryPath);
-        staged.push({ item, temporaryPath, backupPath: null });
+        await ensureParentDirectories(root, item.relativePath, createdDirectories);
+        const directory = await mkdtemp(path.join(path.dirname(item.absolutePath), '.localgit-restore-'));
+        const entry = { item, directory, incoming: path.join(directory, 'incoming'), original: path.join(directory, 'original'),
+          journal: path.join(directory, 'restore.json'), keep: false };
+        staged.push(entry);
+        await downloadVerifiedFile(item, entry.incoming);
       }
       for (const entry of staged) {
-        await verifyRestoreSnapshot(root, entry.item);
-        if (entry.item.exists) {
-          entry.backupPath = `${entry.item.absolutePath}.localgit-restore-${randomUUID()}.tmp`;
-          await copyFile(entry.item.absolutePath, entry.backupPath);
+        const { item } = entry;
+        await verifyRestoreSnapshot(root, item);
+        if (item.exists) {
+          await restoreFiles.copyFile(item.absolutePath, entry.original, constants.COPYFILE_EXCL);
+          await chmod(entry.original, item.mode);
+          if ((await digestFile(entry.original)).sha256 !== item.currentSha256) {
+            throw statusError('A local file changed while preparing recovery. Create a new preview.', 409);
+          }
         }
-        try {
-          await rename(entry.temporaryPath, entry.item.absolutePath);
-        } catch (error) {
-          if (entry.backupPath) await copyFile(entry.backupPath, entry.item.absolutePath).catch(() => {});
-          throw error;
+        await writeFile(entry.journal, JSON.stringify({ path: item.relativePath, existed: item.exists,
+          originalSha256: item.currentSha256, incomingSha256: item.stored.sha256 }), { flag: 'wx', mode: 0o600 });
+        await verifyRestoreSnapshot(root, item);
+        if (item.exists) {
+          await restoreFiles.rename(entry.incoming, item.absolutePath);
+        } else {
+          try { await (restoreFiles.link ?? link)(entry.incoming, item.absolutePath); }
+          catch (error) {
+            if (error.code === 'EEXIST') throw statusError('A local file appeared during restore. Create a new preview.', 409);
+            throw error;
+          }
         }
         committed.push(entry);
       }
-      restoreSucceeded = true;
     } catch (error) {
+      failure = error.status ? error : statusError('Restore failed before all files could be written.', 500);
       for (const entry of committed.reverse()) {
-        if (entry.backupPath) await copyFile(entry.backupPath, entry.item.absolutePath).catch(() => {});
-        else await unlink(entry.item.absolutePath).catch(() => {});
+        const { item } = entry;
+        try {
+          const current = await safeFileDetails(root, item.relativePath, true);
+          if (!current.exists || (await digestFile(current.absolutePath)).sha256 !== item.stored.sha256) throw new Error('Target changed');
+          if (item.exists) {
+            const rollback = path.join(entry.directory, 'rollback');
+            await restoreFiles.copyFile(entry.original, rollback, constants.COPYFILE_EXCL);
+            await chmod(rollback, item.mode);
+            const latest = await safeFileDetails(root, item.relativePath);
+            if ((await digestFile(latest.absolutePath)).sha256 !== item.stored.sha256) throw new Error('Target changed during rollback');
+            await restoreFiles.rename(rollback, item.absolutePath);
+          } else {
+            await restoreFiles.unlink(item.absolutePath);
+          }
+          await verifyRestoreSnapshot(root, item);
+        } catch {
+          entry.keep = true;
+          recovery.push(path.relative(root, entry.directory).split(path.sep).join('/'));
+        }
       }
-      if (error.status) throw error;
-      throw statusError('Restore failed. Local files were preserved or rolled back.', 500);
     } finally {
-      for (const entry of staged) {
-        await unlink(entry.temporaryPath).catch(() => {});
-        if (entry.backupPath) await unlink(entry.backupPath).catch(() => {});
+      const cleanup = [];
+      try {
+        for (const entry of staged) {
+          if (entry.keep) continue;
+          try {
+            for (const file of [entry.incoming, entry.original, path.join(entry.directory, 'rollback'), entry.journal]) {
+              await unlink(file).catch((error) => { if (error.code !== 'ENOENT') throw error; });
+            }
+            await rmdir(entry.directory);
+          } catch {
+            cleanup.push(path.relative(root, entry.directory).split(path.sep).join('/'));
+          }
+        }
+        if (failure) {
+          for (const directory of createdDirectories.reverse()) await rmdir(directory).catch(() => {});
+        }
+      } finally {
+        previews.delete(previewId);
+        releaseTransfer();
       }
-      if (!restoreSucceeded) {
-        for (const directory of createdDirectories.reverse()) await rmdir(directory).catch(() => {});
-      }
-      preview.inProgress = false;
-      releaseTransfer();
+      if (recovery.length) throw statusError('Restore needs manual recovery. Keep the recovery directories and see the recovery guide.', 409, { recovery, cleanup });
+      if (cleanup.length) throw statusError(failure ? 'Restore failed and temporary files need cleanup.' : 'Files were restored, but temporary files need cleanup.', 409, { cleanup });
     }
-    previews.delete(previewId);
+    if (failure) throw failure;
     return { restored: preview.items.map(({ relativePath }) => relativePath) };
   }
 

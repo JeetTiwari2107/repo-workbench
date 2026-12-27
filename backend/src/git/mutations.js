@@ -1,18 +1,17 @@
 import { runGit } from './git-runner.js';
 import { resolveGitPath } from '../workspace/paths.js';
-import { getBranches, getRemotes, getStatus } from './repository.js';
+import { getBranches, getRemotes, getStagedRevision, getStatus } from './repository.js';
+import { lstat, open } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import path from 'node:path';
+import { isPrivatePath } from '../workspace/file-policy.js';
 
 const remoteNamePattern = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const branchPattern = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$/;
 
 function ensureNotSensitive(filePath) {
-  const parts = filePath.replaceAll('\\', '/').toLowerCase().split('/');
-  const name = parts.at(-1) || '';
-  if (parts.some((part) => ['.aws', '.ssh', '.local', '.docker', '.kube', '.gnupg', '.config', 'credentials'].includes(part))
-    || name === '.env' || name.startsWith('.env.') || name === 'id_rsa' || name === 'id_ed25519'
-    || ['id_ecdsa', 'id_dsa', 'id_ecdsa_sk', 'id_ed25519_sk', '.npmrc', '.pypirc', '.netrc', '.git-credentials', 'credentials.json', 'service-account.json', 'kubeconfig'].includes(name)
-    || ['.pem', '.key', '.p12', '.pfx'].some((suffix) => name.endsWith(suffix))) {
-    throw Object.assign(new Error('Files that look like credentials or local settings cannot be staged in LocalGit Studio.'), { status: 400 });
+  if (isPrivatePath(filePath)) {
+    throw Object.assign(new Error('Files that look like credentials or local settings cannot be staged in Repo Workbench.'), { status: 400 });
   }
 }
 
@@ -43,21 +42,46 @@ async function normalizedPaths(repoPath, paths) {
   if (!Array.isArray(paths) || paths.length === 0 || paths.length > 100 || paths.some((item) => typeof item !== 'string')) {
     throw Object.assign(new Error('Select between 1 and 100 repository-relative paths.'), { status: 400 });
   }
-  paths.forEach(ensureNotSensitive);
   return Promise.all(paths.map((filePath) => resolveGitPath(repoPath, filePath)));
 }
 
+const detectedSecret = /-----BEGIN (?:[A-Z]+ )?PRIVATE KEY-----|\b(?:AKIA|ASIA)[A-Z0-9]{16}\b|\bgh[pousr]_[A-Za-z0-9]{36,}\b/;
+
 export async function stagePaths(repoPath, paths) {
   const specs = await normalizedPaths(repoPath, paths);
+  const status = await getStatus(repoPath);
+  const candidates = new Set(status.files.map((file) => file.path));
+  for (const spec of specs) {
+    const relative = spec.slice(':(literal)'.length);
+    ensureNotSensitive(relative);
+    if (!candidates.has(relative)) throw new Error('Select an individual changed file from the working tree.');
+    const absolute = path.join(repoPath, relative);
+    const entry = await lstat(absolute).catch((error) => { if (error.code !== 'ENOENT') throw error; });
+    if (entry?.isDirectory() || (entry && !entry.isFile() && !entry.isSymbolicLink())) throw new Error('Select an individual file, not a directory or special file.');
+    if (!entry?.isFile()) continue;
+    const handle = await open(absolute, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+    try {
+      // A bounded heuristic protects common token formats without logging file content.
+      const sample = Buffer.alloc(64 * 1024);
+      const { bytesRead } = await handle.read(sample, 0, sample.length, 0);
+      if (detectedSecret.test(sample.toString('utf8', 0, bytesRead))) throw new Error('This file appears to contain a credential. Review it in your editor before staging.');
+    } finally {
+      await handle.close();
+    }
+  }
   await execute(repoPath, ['add', '--', ...specs], 'stage');
 }
 
 export async function unstagePaths(repoPath, paths) {
   const specs = await normalizedPaths(repoPath, paths);
-  await execute(repoPath, ['reset', '--quiet', '--', ...specs], 'unstage');
+  const status = await getStatus(repoPath);
+  const staged = new Set(status.files.filter((file) => file.staged).flatMap((file) => [file.path, file.previousPath]));
+  if (specs.some((entry) => !staged.has(entry.slice(':(literal)'.length)))) throw new Error('Select an individual staged file.');
+  const args = status.unborn ? ['rm', '--cached', '--force', '--quiet'] : ['reset', '--quiet'];
+  await execute(repoPath, [...args, '--', ...specs], 'unstage');
 }
 
-export async function commitChanges(repoPath, message) {
+export async function commitChanges(repoPath, message, expectedRevision) {
   if (typeof message !== 'string' || message.trim() === '' || Buffer.byteLength(message, 'utf8') > 4000 || message.includes('\0')) {
     throw Object.assign(new Error('Commit message must contain 1 to 4000 bytes.'), { status: 400 });
   }
@@ -65,6 +89,9 @@ export async function commitChanges(repoPath, message) {
   for (const file of status.files.filter((item) => item.staged)) {
     ensureNotSensitive(file.path);
     if (file.previousPath) ensureNotSensitive(file.previousPath);
+  }
+  if (expectedRevision !== undefined && expectedRevision !== await getStagedRevision(repoPath)) {
+    throw Object.assign(new Error('Staged changes changed. Review the index again before committing.'), { status: 409 });
   }
   await execute(repoPath, ['commit', '-m', message], 'commit');
 }
@@ -108,7 +135,7 @@ function isAllowedRemoteUrl(value) {
 
 async function validateRemote(repoPath, name, push = false) {
   if (typeof name !== 'string' || !remoteNamePattern.test(name)) throw Object.assign(new Error('Remote name is invalid.'), { status: 400 });
-  if (!(await getRemotes(repoPath)).some((remote) => remote.name === name)) throw Object.assign(new Error('Remote does not exist.'), { status: 404 });
+  if (!(await execute(repoPath, ['remote'], 'remote list')).split(/\r?\n/).includes(name)) throw Object.assign(new Error('Remote does not exist.'), { status: 404 });
   const args = ['remote', 'get-url', ...(push ? ['--push'] : []), '--all', name];
   const output = await execute(repoPath, args, 'remote validation');
   const urls = output.split(/\r?\n/).filter(Boolean);
@@ -123,25 +150,32 @@ export async function fetchRemote(repoPath, name) {
   await execute(repoPath, ['-c', 'protocol.ext.allow=never', 'fetch', '--no-progress', '--no-recurse-submodules', remote.name], 'fetch', true);
 }
 
-export async function pullFastForward(repoPath) {
+export async function pullFastForward(repoPath, name) {
   const status = await getStatus(repoPath);
   if (!status.upstream) throw Object.assign(new Error('No upstream branch is configured. Push once to set an upstream before pulling.'), { status: 400 });
   const remotes = await getRemotes(repoPath);
   const remoteName = remotes.map((remote) => remote.name).sort((a, b) => b.length - a.length).find((name) => status.upstream.startsWith(`${name}/`));
   if (!remoteName) throw Object.assign(new Error('The configured upstream does not use a listed remote.'), { status: 400 });
+  if (name !== undefined && name !== remoteName) throw Object.assign(new Error('Choose the remote configured as this branch’s upstream to pull.'), { status: 409 });
   const { urls } = await validateRemote(repoPath, remoteName);
   const branch = status.upstream.slice(remoteName.length + 1);
   if (!branchPattern.test(branch)) throw Object.assign(new Error('The configured upstream branch is invalid.'), { status: 400 });
   if (urls.some((url) => !isAllowedRemoteUrl(url))) throw Object.assign(new Error('This remote protocol is not allowed.'), { status: 400 });
-  await execute(repoPath, ['-c', 'protocol.ext.allow=never', 'pull', '--ff-only', '--no-recurse-submodules', remoteName, branch], 'pull', true);
+  await execute(repoPath, ['-c', 'protocol.ext.allow=never', 'pull', '--no-rebase', '--ff-only', '--no-recurse-submodules', remoteName, branch], 'pull', true);
 }
 
-export async function pushRemote(repoPath, name) {
+export async function pushRemote(repoPath, name, revision) {
   const remote = await validateRemote(repoPath, name, true);
   if (remote.urls.some((url) => !isAllowedRemoteUrl(url))) throw Object.assign(new Error('This push remote protocol is not allowed.'), { status: 400 });
   const status = await getStatus(repoPath);
   if (!status.branch) throw Object.assign(new Error('Push is unavailable while HEAD is detached.'), { status: 400 });
   const branches = await getBranches(repoPath);
   if (!branches.some((entry) => entry.name === status.branch)) throw Object.assign(new Error('Create a commit before pushing this branch.'), { status: 400 });
-  await execute(repoPath, ['-c', 'protocol.ext.allow=never', 'push', '--no-progress', '--set-upstream', remote.name, status.branch], 'push', true);
+  const ref = `refs/heads/${status.branch}`;
+  if (revision !== undefined) {
+    const current = (await getRemotes(repoPath)).find((entry) => entry.name === name);
+    if (current?.revision !== revision) throw Object.assign(new Error('Remote settings changed. Refresh and review the push destinations.'), { status: 409 });
+  }
+  await execute(repoPath, ['-c', 'protocol.ext.allow=never', '-c', `remote.${remote.name}.mirror=false`, 'push',
+    '--no-progress', '--no-follow-tags', '--recurse-submodules=no', '--set-upstream', remote.name, `${ref}:${ref}`], 'push', true);
 }

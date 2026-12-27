@@ -27,9 +27,7 @@ jobs:
       - name: Build frontend
         run: npm run build
       - name: Run tests
-        run: |
-          npm test
-          node --test projects/Vaanix/tests/*.test.mjs
+        run: npm test
       - name: Audit backend dependencies
         run: npm audit --prefix backend --audit-level=high
       - name: Audit frontend dependencies

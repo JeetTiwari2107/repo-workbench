@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { runGit } from './git-runner.js';
 import { resolveGitPath } from '../workspace/paths.js';
 
@@ -51,12 +52,24 @@ function parseStatus(output) {
       conflicted: ['DD', 'AU', 'UD', 'UA', 'DU', 'AA', 'UU'].includes(`${indexStatus}${worktreeStatus}`),
     });
   }
-  return { branch, upstream: upstreamMatch?.[1] || null, ahead, behind, files };
+  return { branch, unborn: branchDetail.startsWith('No commits yet on '), upstream: upstreamMatch?.[1] || null, ahead, behind, files };
 }
 
 export async function getStatus(repoPath) {
   const output = await git(repoPath, ['-c', 'core.quotepath=false', 'status', '--porcelain=v1', '-z', '--branch', '--untracked-files=all'], {}, 'status');
   return parseStatus(output);
+}
+
+export async function getStagedRevision(repoPath) {
+  const entries = await git(repoPath, ['diff', '--cached', '--raw', '-z', '--no-abbrev',
+    '--no-ext-diff', '--no-textconv', '--no-renames', '--'], {}, 'staged changes');
+  return createHash('sha256').update(entries).digest('hex');
+}
+
+export async function getInspectionStatus(repoPath) {
+  const branch = (await git(repoPath, ['branch', '--show-current'], {}, 'current branch')).trim() || null;
+  const head = await runGit(repoPath, ['rev-parse', '--verify', '--quiet', 'HEAD']);
+  return { branch, unborn: Boolean(branch && head.exitCode === 1), upstream: null, ahead: 0, behind: 0, files: [] };
 }
 
 export async function getDiff(repoPath, { path, staged = false } = {}) {
@@ -67,11 +80,23 @@ export async function getDiff(repoPath, { path, staged = false } = {}) {
   return output;
 }
 
-export async function getHistory(repoPath, limit = 30) {
+export async function getHistory(repoPath, limit = 30, { offset = 0, search = '' } = {}) {
   const count = Number.isInteger(limit) ? Math.max(1, Math.min(limit, 100)) : 30;
+  const head = await runGit(repoPath, ['rev-parse', '--verify', '--quiet', 'HEAD']);
+  if (head.exitCode === 1 && !head.timedOut && !head.truncated) {
+    const symbolic = await runGit(repoPath, ['symbolic-ref', '--quiet', 'HEAD']);
+    const branch = symbolic.stdout.trimEnd();
+    if (symbolic.exitCode === 0 && branch.startsWith('refs/heads/')) {
+      const ref = await runGit(repoPath, ['show-ref', '--exists', branch]);
+      if (ref.exitCode === 2) return [];
+    }
+  }
   const format = '--format=%H%x00%an%x00%aI%x00%s';
-  const output = await git(repoPath, ['-c', 'core.quotepath=false', 'log', '-z', '-n', String(count), '--date=iso-strict', format, '--no-color'], {}, 'history');
-  const fields = output.split('\0').filter(Boolean);
+  const args = ['log', '-z', '-n', String(count), `--skip=${offset}`, format, '--no-color', '--no-show-signature'];
+  if (search) args.push('--fixed-strings', '--regexp-ignore-case', `--grep=${search}`);
+  args.push('HEAD', '--');
+  const output = await git(repoPath, args, {}, 'history');
+  const fields = output.endsWith('\0') ? output.slice(0, -1).split('\0') : output.split('\0');
   const commits = [];
   for (let index = 0; index + 3 < fields.length; index += 4) {
     const [hash, author, date, subject] = fields.slice(index, index + 4);
@@ -111,8 +136,14 @@ function redactRemoteUrl(value) {
 export async function getRemotes(repoPath) {
   const namesOutput = await git(repoPath, ['remote'], {}, 'remote list');
   const names = namesOutput.split(/\r?\n/).filter(Boolean);
-  return Promise.all(names.map(async (name) => {
-    const urlsOutput = await git(repoPath, ['remote', 'get-url', '--all', name], {}, 'remote details');
-    return { name, urls: urlsOutput.split(/\r?\n/).filter(Boolean).map(redactRemoteUrl) };
-  }));
+  if (names.length > 40) throw Object.assign(new Error('Too many remotes to display. Manage them in Git.'), { status: 413 });
+  const remotes = [];
+  for (const name of names) {
+    const urls = await git(repoPath, ['remote', 'get-url', '--all', name], {}, 'fetch destinations');
+    const pushUrls = await git(repoPath, ['remote', 'get-url', '--push', '--all', name], {}, 'push destinations');
+    const clean = (value) => value.split(/\r?\n/).filter(Boolean).map(redactRemoteUrl);
+    remotes.push({ name, urls: clean(urls), pushUrls: clean(pushUrls),
+      revision: createHash('sha256').update(JSON.stringify([urls, pushUrls])).digest('hex') });
+  }
+  return remotes;
 }

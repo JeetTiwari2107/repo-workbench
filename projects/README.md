@@ -6,7 +6,7 @@ This directory contains standalone projects and experiments maintained by **Jeet
 
 | Project | Location | Focus | Status |
 | :--- | :--- | :--- | :--- |
-| **LocalGit Studio** | [`/`](../) | Local-first Git workspace alongside VS Code, with optional S3 backups | Active |
+| **Repo Workbench** | [`/`](../) | Local-first Git workspace alongside VS Code, with optional S3 backups | Active |
 | **Vaanix** | [Repository](https://github.com/JeetTiwari2107/Vaanix) | Voice-first daily-entry demo for community workers in India | Active |
 | *Upcoming projects* | [`./<project-name>/`](./) | Open-source tools, AI/data experiments, and utilities | Planned |
 

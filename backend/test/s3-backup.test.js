@@ -2,7 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { CopyObjectCommand, GetObjectCommand, PutObjectCommand, DeleteObjectCommand } from '@aws-sdk/client-s3';
 import { Readable } from 'node:stream';
-import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { copyFile, link, mkdir, readFile, readdir, rename, rm, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { createGitFixture } from './helpers/git-fixture.js';
 import { createBackupService } from '../src/storage/backup-service.js';
@@ -36,13 +37,20 @@ class MemoryS3 {
         this.failNextManifestVersion = false;
         throw new Error('simulated interrupted upload');
       }
-      this.objects.set(address, { body: Buffer.concat(chunks), metadata: command.input.Metadata || {} });
+      const current = this.objects.get(address);
+      const { IfMatch, IfNoneMatch } = command.input;
+      if ((IfMatch && current?.etag !== IfMatch) || (IfNoneMatch === '*' && current)) {
+        throw Object.assign(new Error('Precondition failed'), { $metadata: { httpStatusCode: 412 } });
+      }
+      const data = Buffer.concat(chunks);
+      const etag = `"${createHash('sha256').update(data).digest('hex')}"`;
+      this.objects.set(address, { body: data, etag, metadata: command.input.Metadata || {} });
       return {};
     }
     if (command instanceof GetObjectCommand) {
       const object = this.objects.get(address);
       if (!object) throw Object.assign(new Error('Missing object'), { name: 'NoSuchKey', $metadata: { httpStatusCode: 404 } });
-      return { Body: Readable.from([object.body]), ContentLength: object.body.length, Metadata: object.metadata };
+      return { Body: Readable.from([object.body]), ContentLength: object.body.length, Metadata: object.metadata, ETag: object.etag };
     }
     if (command instanceof DeleteObjectCommand) {
       this.objects.delete(address);
@@ -60,10 +68,56 @@ class MemoryS3 {
   }
 }
 
-function service(client = new MemoryS3()) {
+function service(client = new MemoryS3(), restoreFiles) {
   const config = { bucket: 'private-bucket', prefix: 'personal-backup', region: 'us-east-1', endpoint: undefined };
-  return { client, storage: createBackupService({ config, client }) };
+  return { client, storage: createBackupService({ config, client, restoreFiles }) };
 }
+
+test('concurrent backup services cannot silently overwrite the same manifest', async (t) => {
+  const { root } = await createGitFixture(t);
+  const { client, storage: first } = service();
+  const { storage: second } = service(client);
+  for (const file of ['before.txt', 'a.txt', 'b.txt']) await writeFile(path.join(root, file), file);
+  const initial = await first.createBackupPreview(root, ['before.txt']);
+  await first.backup(initial.previewId, root);
+  const [a, b] = await Promise.all([first.createBackupPreview(root, ['a.txt']), second.createBackupPreview(root, ['b.txt'])]);
+  client.blockNextPut = true;
+  // The initial backup also used the fake client, so use a new rendezvous for this write.
+  client.putStarted = new Promise((resolve) => { client.signalPutStarted = resolve; });
+  const waiting = first.backup(a.previewId, root);
+  const stale = assert.rejects(waiting, /manifest changed/i);
+  await client.putStarted;
+  try { await second.backup(b.previewId, root); } finally { client.releasePut(); }
+  await stale;
+  assert.deepEqual((await first.getManifest(root)).files.map((entry) => entry.path), ['b.txt', 'before.txt']);
+});
+
+test('failed multi-file restore retains the original and journal when rollback is blocked', async (t) => {
+  const { root } = await createGitFixture(t);
+  const { storage } = service(new MemoryS3(), {
+    copyFile, unlink,
+    rename: async (source, target) => {
+      if (path.basename(target) === 'b.txt' || path.basename(source) === 'rollback') throw new Error('Synthetic filesystem fault');
+      return rename(source, target);
+    },
+  });
+  const files = ['a.txt', 'b.txt'];
+  for (const file of files) await writeFile(path.join(root, file), 'stored');
+  const backup = await storage.createBackupPreview(root, files);
+  await storage.backup(backup.previewId, root);
+  for (const file of files) await writeFile(path.join(root, file), 'local original');
+  const restore = await storage.createRestorePreview(root, files);
+  await assert.rejects(storage.restore(restore.previewId, root, files), (error) => {
+    assert.match(error.message, /manual recovery/i);
+    assert.equal(error.details.recovery.length, 1);
+    return true;
+  });
+  const directories = (await readdir(root)).filter((name) => name.startsWith('.localgit-restore-'));
+  assert.equal(directories.length, 1);
+  assert.equal(await readFile(path.join(root, directories[0], 'original'), 'utf8'), 'local original');
+  assert.equal(JSON.parse(await readFile(path.join(root, directories[0], 'restore.json'), 'utf8')).path, 'a.txt');
+  assert.equal(await readFile(path.join(root, 'b.txt'), 'utf8'), 'local original');
+});
 
 test('manual selected-file backup writes a secret-free versioned manifest and restore requires exact overwrite confirmation', async (t) => {
   const { root } = await createGitFixture(t);
@@ -185,6 +239,27 @@ test('restore rejects a same-sized corrupted S3 object and preserves the local f
   const restorePreview = await storage.createRestorePreview(root, ['asset.bin']);
   await assert.rejects(storage.restore(restorePreview.previewId, root, ['asset.bin']), /SHA-256/i);
   assert.equal(await readFile(file, 'utf8'), 'local edits to preserve');
+  assert.deepEqual((await readdir(root)).filter((name) => name.startsWith('.localgit-restore-')), []);
+});
+
+test('restore preserves a file that appears just before installing a missing target', async (t) => {
+  const { root } = await createGitFixture(t);
+  const target = path.join(root, 'asset.bin');
+  await writeFile(target, 'saved copy');
+  const { storage } = service(new MemoryS3(), {
+    copyFile, rename, unlink,
+    async link(source, destination) {
+      await writeFile(destination, 'new editor content', { flag: 'wx' });
+      return link(source, destination);
+    },
+  });
+  const backup = await storage.createBackupPreview(root, ['asset.bin']);
+  await storage.backup(backup.previewId, root);
+  await unlink(target);
+  const preview = await storage.createRestorePreview(root, ['asset.bin']);
+  await assert.rejects(storage.restore(preview.previewId, root), /appeared during restore/i);
+  assert.equal(await readFile(target, 'utf8'), 'new editor content');
+  assert.deepEqual((await readdir(root)).filter((name) => name.startsWith('.localgit-restore-')), []);
 });
 
 test('restore recreates missing parent directories inside the selected repository', async (t) => {

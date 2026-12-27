@@ -1,75 +1,55 @@
-# Repo Workbench — Local-First Git Workspace
+# Repo Workbench
 
-> Maintained by **Jeet Tiwari** · [Portfolio](https://jeet-tiwari-portfolio.pages.dev/) · [LinkedIn](https://www.linkedin.com/in/jeet-tiwari/) · [GitHub](https://github.com/JeetTiwari2107)
+Repo Workbench is a local-first interface for real Git repositories. Review changes and operate on the same working tree you use in your editor. Personal backup to an S3-compatible bucket is optional and runs only when you select files and request a transfer.
 
-Repo Workbench is a desktop-friendly workspace for reviewing and managing real Git repositories while continuing to use VS Code or another editor. Git remains authoritative. Optional S3-compatible storage supports manual backups of files you select.
+## Run locally
 
-The application runs locally on your computer. The static project page does not access repository files or host a shared workspace.
-
-## Features
-
-- Open an existing Git repository or select a folder containing repositories.
-- Review branches, staged and unstaged changes, diffs, recent commits, and remotes.
-- Stage, unstage, commit, create and switch branches, fetch, fast-forward pull, and push.
-- Edit the same working tree in VS Code or another editor.
-- Back up selected large files manually to your own S3-compatible bucket, with SHA-256 verification.
-- Run locally with Node.js and Git; MongoDB and Docker are not required.
-
-## Quick start
-
-**Requirements:** Node.js 22.12 or newer and Git 2.40 or newer.
+Use **Node.js 24.x** (the CI target), npm, and **Git 2.40 or newer**. Start from the provided Repo Workbench checkout or an extracted source package. Run these commands in that directory:
 
 ```powershell
-git clone https://github.com/JeetTiwari2107/localgit-studio.git
-Set-Location localgit-studio
 npm run setup
 npm start -- --repo "C:\work\your-project"
 ```
 
-Open [http://127.0.0.1:3000](http://127.0.0.1:3000). The server binds to loopback only. To browse repositories under a workspace folder, pass `--root` instead:
+Open [http://127.0.0.1:3000](http://127.0.0.1:3000). To browse repositories under a folder, start with `--root` instead:
 
 ```powershell
 npm start -- --root "D:\workspaces"
 ```
 
-See the [step-by-step tutorial](docs/tutorial.md) for setup, development, and optional backup configuration.
+Use one selector per launch. `npm run setup` installs locked backend and frontend dependencies and builds the production interface. For development, run `npm run dev -- --repo <path>` or `npm run dev -- --root <path>`. See the [step-by-step tutorial](docs/tutorial.md).
 
-To work on Repo Workbench itself, use `npm run dev -- --repo "C:\work\your-project"` or `npm run dev -- --root "D:\workspaces"`. This starts the Vite UI and local API. `npm run build` creates the production frontend. Open the same repository folder in VS Code with **File → Open Folder** (or `code "C:\work\your-project"`). Both tools operate on the same working tree and `.git` directory.
+## What you can do
 
-## Git and optional S3
+- Review branches, history, staged and unstaged changes, and diffs.
+- Stage and unstage files, review the staged selection, and commit.
+- Create or switch branches, fetch, pull with fast-forward only, and push without force.
+- Back up or restore explicitly selected files in personal S3-compatible storage. The app compares SHA-256 and size against its manifest before restoring data.
 
-Git on disk is the source of truth. Git remotes handle collaboration. Repo Workbench uses the installed Git executable for a fixed set of operations and does not ask for Git tokens. Pull is fast-forward only and push never force-pushes.
+## Safety and limitations
 
-S3 is optional personal backup storage, not a Git remote or shared Git LFS service. To configure it, copy `.localgit-studio.env.example` to `.localgit-studio.env`, set the bucket and region, and use your normal AWS profile or credential provider. Never put access keys in the settings file. Backups are manual and limited to files you select. The browser never receives AWS credentials.
+- The API binds to loopback and checks the request host and origin. Keep it local and avoid exposing it through a reverse proxy or tunnel.
+- Full working-tree inspection and Git writes require per-session repository trust. Trust a repository only if you are prepared to run its Git hooks, filters and other local Git configuration.
+- The app expects an ordinary working tree with its own in-tree `.git` directory. Linked worktrees and externally stored Git metadata are unsupported.
+- A failed connection check pauses Git writes until a successful refresh. **Retry** reloads workspace state. If a connection drops during a write, check the repository before deciding whether to repeat it.
+- Git uses your configured local Git identity and remote authentication. S3 credentials stay in the local AWS SDK provider chain. Review the [backup setup and limits](docs/s3-backup.md), [restore recovery guide](docs/recovery.md) and [security policy](SECURITY.md).
 
-## Security
-
-The app requires an explicit `--repo` or `--root`, binds to `127.0.0.1`, validates local Host/Origin requests, and protects API mutations with a per-process CSRF token. It also limits API traffic to 300 requests per minute per local client. Workspace path checks reject traversal and symlink escapes. Sensitive files cannot be staged or backed up through the app; Git subprocesses have bounded output and timeouts. Do not expose the local server through a tunnel or reverse proxy.
-
-GitHub Actions run tests, a production build, dependency audits, a Git-history secret scan, and CodeQL analysis. Read [SECURITY.md](SECURITY.md) for vulnerability reporting and security details.
-
-## Checks
+## Verify and develop
 
 ```powershell
 npm test
 npm run build
-npm audit --prefix backend --omit=dev
-npm audit --prefix frontend
+npm run verify
 ```
 
-## Project layout
+`npm run verify` writes a sanitized local report to `artifacts/verification.json`. `npm run benchmark` runs a bounded synthetic local workload. To check current npm advisories against the lockfiles, run `npm run verify -- --audit` with access to the package registry. The test matrix includes disposable Git repositories, local file transport and mock storage. Those checks do not establish live AWS permissions, endpoint compatibility or transfer performance. CI definitions are in `.github/workflows/`.
 
-- `backend/` — loopback API, Git integration, workspace boundaries, and optional S3 backup service.
-- `frontend/` — React interface and Vite configuration.
-- `scripts/` — local development launcher.
-- `docs/architecture.md` — runtime and data-flow overview.
-- `docs/tutorial.md` — setup and usage guide.
-- [Vaanix](https://github.com/JeetTiwari2107/Vaanix) — a separate voice-first fieldwork demo with its own run instructions and MIT license.
-- `projects/README.md` — index of standalone projects in this repository.
-- `.github/workflows/` — CI, CodeQL, and secret scanning.
+To run the optional 288 MiB backup and restore fixture, set the environment variable REPO_WORKBENCH_LARGE_FILE_TEST to 1 for one run of node --test backend/test/s3-large-file.test.js. The test uses a disk-backed S3 mock and temporary Git repositories. Allow at least 1 GiB of temporary disk space.
+
+The [architecture guide](docs/architecture.md) describes the frontend, API, Git and storage boundaries. The root `index.html` is a static project page. The installed app serves the built `frontend/` interface.
 
 ## License
 
-Repo Workbench is licensed under the MIT License; see [LICENSE](LICENSE). Vaanix has its own MIT license in its [separate repository](https://github.com/JeetTiwari2107/Vaanix). Third-party dependencies keep their own licenses.
+[MIT](LICENSE). Dependencies retain their own license terms.
 
-The static project page is available at [jeettiwari2107.github.io/localgit-studio](https://jeettiwari2107.github.io/localgit-studio/).
+The static project page is available at [jeettiwari2107.github.io/repo-workbench](https://jeettiwari2107.github.io/repo-workbench/).

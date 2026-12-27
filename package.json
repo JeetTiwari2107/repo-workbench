@@ -1,5 +1,5 @@
 {
-  "name": "localgit-studio",
+  "name": "repo-workbench",
   "version": "1.0.0",
   "private": true,
   "type": "module",
@@ -13,6 +13,8 @@
     "start": "node backend/src/server.js",
     "dev": "node scripts/dev.js",
     "build": "npm --prefix frontend run build",
-    "test": "node --test backend/test/*.test.js"
+    "test": "node --test backend/test/*.test.js",
+    "verify": "node scripts/verify.mjs",
+    "benchmark": "node scripts/benchmark.mjs"
   }
 }

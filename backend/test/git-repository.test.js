@@ -48,5 +48,9 @@ test('Git diffs and history use repository-relative paths and return recent comm
 test('configured remote credentials are redacted from local API results', async (t) => {
   const { root, git } = await createGitFixture(t);
   git(['remote', 'add', 'origin', 'https://username:secret@example.invalid/owner/repo.git']);
-  assert.deepEqual(await getRemotes(root), [{ name: 'origin', urls: ['https://example.invalid/owner/repo.git'] }]);
+  const [remote] = await getRemotes(root);
+  assert.equal(remote.name, 'origin');
+  assert.deepEqual(remote.urls, ['https://example.invalid/owner/repo.git']);
+  assert.deepEqual(remote.pushUrls, remote.urls);
+  assert.match(remote.revision, /^[a-f0-9]{64}$/);
 });
