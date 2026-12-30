@@ -1,3 +1,4 @@
+import { changeId, refreshChecked } from './change-id.js';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api, bootstrapSession, get, isConnectionError, post } from './lib/api.js';
 import { UntrackedPreview } from './UntrackedPreview.jsx';
@@ -44,7 +45,7 @@ function App() {
   const [checkedFiles, setCheckedFiles] = useState([]);
   const checkedRef = useRef([]);
   const [activeTab, setActiveTab] = useState('changes');
-  const [selectedFile, setSelectedFile] = useState(null);
+  const [selectedId, setSelectedId] = useState(null);
   const [diff, setDiff] = useState('');
   const [diffLoading, setDiffLoading] = useState(false);
   const [previewRequest, setPreviewRequest] = useState(null);
@@ -124,7 +125,7 @@ function App() {
     try {
       if (connectionInterrupted.current) await bootstrapSession(controller.signal);
       const previous = statusRef.current;
-      const selected = checkedRef.current.map(file => file.path);
+      const selected = [...new Set(checkedRef.current.map(file => file.path))];
       const statusPath = `/api/workspace/status${query}&page=${page ?? previous?.page ?? 0}${force ? '&fresh=1' : ''}`;
       const nextStatus = selected.length
         ? await get(statusPath, { ...options, method: 'POST', body: JSON.stringify({ selected }) })
@@ -139,16 +140,15 @@ function App() {
         setDiffChoice(null);
       } else if (checkedRef.current.length) {
         const requested = new Set(selected);
-        const latest = new Map([...nextStatus.selectedFiles, ...nextStatus.files].map(file => [file.path, file]));
-        updateCheckedFiles(checkedRef.current.flatMap(file => latest.get(file.path) ?? (requested.has(file.path) ? [] : file)));
+        updateCheckedFiles(refreshChecked(checkedRef.current, requested, nextStatus));
       }
       setLastRefresh(new Date());
       connectionInterrupted.current = false;
       setStatusOffline(false);
       setStale('');
       if (force || changedScope) setDiffVersion((version) => version + 1);
-      setSelectedFile((current) => !changedScope && current && nextStatus.files.some((item) => item.path === current)
-        ? current : nextStatus.files[0]?.path ?? null);
+      setSelectedId((current) => !changedScope && current && nextStatus.files.some((item) => changeId(item) === current)
+        ? current : changeId(nextStatus.files[0]));
     } catch (failure) {
       if (controller.signal.aborted) return;
       retryAt.current = Date.now() + Math.max(5, failure.retryAfter || 0) * 1000;
@@ -212,7 +212,8 @@ function App() {
     if (fileList.current) fileList.current.scrollTop = 0;
   }, [repo, status?.page]);
 
-  const selectedChange = status?.files.find((file) => file.path === selectedFile);
+  const selectedChange = status?.files.find((file) => changeId(file) === selectedId);
+  const selectedFile = selectedChange?.path;
   const selectedChangeKind = selectedChange ? `${selectedChange.index}${selectedChange.worktree}` : '';
   const repositoryVersion = status?.repositoryVersion;
   const previewScope = activeTab === 'changes' && status?.trusted && status.worktreeState === 'complete'
@@ -377,7 +378,7 @@ function App() {
     setLoadingChangesPage(false);
     setRepo(id); setStatus(null); setBranches([]); setRemotes([]); setHistory([]); setNextHistory(null);
     setHistorySearch(''); setHistoryOffset(0); setHistoryState('Loading history…'); setRemoteName('');
-    setSelectedFile(null); setPreviewRequest(null); updateCheckedFiles([]); setDiff(''); setDiffChoice(null); setCommitPreview(null); setCommitMessage(draft?.commitMessage || ''); setBranchName(draft?.branchName || '');
+    setSelectedId(null); setPreviewRequest(null); updateCheckedFiles([]); setDiff(''); setDiffChoice(null); setCommitPreview(null); setCommitMessage(draft?.commitMessage || ''); setBranchName(draft?.branchName || '');
     setBackupConfig(null); setBackupManifest([]); setBackupPathInput(''); setBackupPaths([]); setBackupPreview(null);
     setBackupProgress(null); setVersions([]); setNextVersion(null); setRestoreSelection('');
     setRestorePaths([]); setRestorePreview(null); setOverwritePaths([]);
@@ -560,12 +561,12 @@ function App() {
   const readOnly = writesPaused || loadingChangesPage || status?.worktreeState !== 'complete';
   const selectedRemote = remotes.find((item) => item.name === remoteName);
   const canPull = Boolean(selectedRemote && status?.upstream?.startsWith(`${remoteName}/`));
-  const selectedPaths = new Set(checkedFiles.map(file => file.path));
+  const selectedIds = new Set(checkedFiles.map(changeId));
   const stageSelection = checkedFiles.filter(file => file.unstaged || file.untracked || file.conflicted).map(file => file.path);
   const unstageSelection = checkedFiles.filter(file => file.staged).map(file => file.path);
 
   function toggleFile(file, checked) {
-    const next = checked ? [...checkedRef.current, file] : checkedRef.current.filter(item => item.path !== file.path);
+    const next = checked ? [...checkedRef.current, file] : checkedRef.current.filter(item => changeId(item) !== changeId(file));
     if (checked && new TextEncoder().encode(JSON.stringify(next.map(item => item.path))).length > 48 * 1024) {
       setError('The selected paths are too long to submit together. Select fewer files.');
       return;
@@ -627,7 +628,7 @@ function App() {
           <aside className="file-panel panel">
             <div className="panel-heading working-tree-heading"><div><h2>Working tree</h2><span>{totalFiles != null ? `${totalFiles} changed ${totalFiles === 1 ? 'file' : 'files'}` : status ? 'Change count unavailable' : 'Loading changes…'}</span></div><button className="icon-button" title="Refresh" onClick={() => refresh(false, true)} disabled={busy} aria-label="Refresh status">↻</button></div>
             <div className="file-list" ref={fileList} aria-busy={loadingChangesPage}>
-              {status?.files.map((file) => <div className="file-row" key={file.path}><input type="checkbox" aria-label={`Select ${file.path}`} checked={selectedPaths.has(file.path)} disabled={readOnly || (!selectedPaths.has(file.path) && checkedFiles.length >= 50)} onChange={(event) => toggleFile(file, event.target.checked)} /><button className={`file-item ${selectedFile === file.path ? 'selected' : ''}`} onClick={() => { setSelectedFile(file.path); setDiffChoice(null); requestUntrackedPreview(file); }}><span className={`file-status ${file.conflicted ? 'conflict' : file.untracked ? 'new' : file.staged ? 'staged' : ''}`}>{file.conflicted ? '!' : file.untracked ? 'U' : file.staged ? 'S' : 'M'}</span><span className="file-name" title={file.path}>{file.path}</span><span className="file-kind">{fileState(file)}</span></button></div>)}
+              {status?.files.map((file) => <div className="file-row" key={changeId(file)}><input type="checkbox" aria-label={`Select ${file.path} (${fileState(file)})`} checked={selectedIds.has(changeId(file))} disabled={readOnly || (!selectedIds.has(changeId(file)) && checkedFiles.length >= 50)} onChange={(event) => toggleFile(file, event.target.checked)} /><button className={`file-item ${selectedId === changeId(file) ? 'selected' : ''}`} onClick={() => { setSelectedId(changeId(file)); setDiffChoice(null); requestUntrackedPreview(file); }}><span className={`file-status ${file.conflicted ? 'conflict' : file.untracked ? 'new' : file.staged ? 'staged' : ''}`}>{file.conflicted ? '!' : file.untracked ? 'U' : file.staged ? 'S' : 'M'}</span><span className="file-name" title={file.path}>{file.path}</span><span className="file-kind">{fileState(file)}</span></button></div>)}
               {status && status.files.length === 0 && <div className="file-empty"><strong>{
                 status.worktreeState === 'complete' ? 'Working tree clean' : status.worktreeState === 'untrusted'
                   ? 'Working tree inspection needs trust' : status.worktreeState === 'staged-only' ? 'No staged changes' : 'Staged changes unavailable'

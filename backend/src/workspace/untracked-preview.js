@@ -47,6 +47,11 @@ export async function readUntrackedPreview(root, selected, { checkScope, checkEl
   }
 
   const absolute = path.resolve(root, selected);
+  // Enforce a separator boundary before every filesystem call, even on Windows.
+  const base = path.resolve(root);
+  if (!absolute.startsWith(base.endsWith(path.sep) ? base : base + path.sep) || absolute === base) {
+    throw failure(400, 'Choose a file inside this working tree.');
+  }
   const head = path.join(root, '.git', 'HEAD');
   await checkScope();
   const initial = await fileVersion(root, selected, absolute);

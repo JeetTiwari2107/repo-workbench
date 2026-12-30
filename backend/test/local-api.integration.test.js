@@ -457,8 +457,8 @@ test('untracked preview rejects disallowed paths and bounded unsupported content
     'binary.bin': Buffer.from([0, 1, 0, 2]),
     'utf16.txt': Buffer.from([255, 254, 65, 0]),
     'control.txt': '\u001b[31mplain',
-    '.env': 'SYNTHETIC_SECRET=withheld',
-    'secrets.txt': 'SYNTHETIC_SECRET=withheld',
+    '.env': 'fictional restricted file',
+    'secrets.txt': 'fictional restricted file',
     'marker.txt': '-----BEGIN PRIVATE KEY-----\nfictional marker only',
     'ignored.txt': 'ignored synthetic file',
   };
