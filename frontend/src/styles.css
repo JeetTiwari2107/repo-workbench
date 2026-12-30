@@ -33,6 +33,19 @@ button:focus-visible, input:focus-visible, select:focus-visible, summary:focus-v
 .file-row { display: grid; grid-template-columns: 22px minmax(0, 1fr); align-items: center; }
 .file-row > input { width: 17px; height: 17px; margin: 0 3px; accent-color: #005db7; }
 .file-row > button { min-width: 0; }
+.changes-pages { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 8px 13px; }
+.changes-pages select { min-width: 0; min-height: 36px; }
+.change-selection { margin: 0 0 8px; font-size: 12px; }
+.diff-content .center-muted { color: var(--workbench-text-muted); }
+.untracked-preview { padding: 12px 14px; }
+.untracked-preview-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
+.untracked-preview-toolbar strong { flex: 1 1 100%; color: var(--workbench-ink); font-size: 13px; }
+.untracked-preview p { margin: 10px 0; line-height: 1.5; font-size: 13px; }
+.untracked-preview-text { max-height: min(55vh, 32rem); overflow: auto; margin: 10px 0 0; padding: 12px;
+  white-space: pre-wrap; overflow-wrap: anywhere; unicode-bidi: plaintext; color: var(--workbench-ink);
+  background: var(--workbench-surface); border: 1px solid var(--workbench-line); border-radius: 6px;
+  font: 12px/1.6 'IBM Plex Mono', Consolas, monospace; }
+.untracked-preview-text:focus-visible { outline: 2px solid #005db7; outline-offset: -2px; }
 .diff-switch { display: flex; gap: 8px; flex-wrap: wrap; padding: 8px 12px; }
 .diff-switch [aria-pressed="true"] { background: #e0edff; color: #114c85; }
 .diff-heading strong, .history-item strong, .config-state code { overflow-wrap: anywhere; }

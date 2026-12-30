@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { chmod, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { runGit } from '../src/git/git-runner.js';
+import { gitPathLengthMessage, runGit } from '../src/git/git-runner.js';
 
 test('Git runner passes argv literally and never starts a shell', async (t) => {
   const cwd = await mkdtemp(path.join(os.tmpdir(), 'localgit-runner-'));
@@ -40,4 +40,11 @@ test('Git runner terminates a child that exceeds its execution timeout', { skip:
     if (previousPath === undefined) delete process.env.PATH;
     else process.env.PATH = previousPath;
   }
+});
+
+test('Git path-length failures point to a shorter path without exposing raw diagnostic details', () => {
+  const result = gitPathLengthMessage('remote: could not write /synthetic/remote.git/objects: Filename too long');
+  assert.match(result, /shorter checkout or local remote path/i);
+  assert.doesNotMatch(result, /synthetic|objects/);
+  assert.equal(gitPathLengthMessage('fatal: authentication failed'), null);
 });

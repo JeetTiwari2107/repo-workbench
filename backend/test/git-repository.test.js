@@ -1,9 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { lstat, readFile, writeFile } from 'node:fs/promises';
+import { execFileSync } from 'node:child_process';
+import { lstat, mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { createGitFixture, createTempDirectory } from './helpers/git-fixture.js';
-import { getBranches, getDiff, getHistory, getRemotes, getStatus } from '../src/git/repository.js';
+import { getBranches, getDiff, getHistory, getRemotes, getStagedRevision, getStatus } from '../src/git/repository.js';
+import { stagePaths } from '../src/git/mutations.js';
 import { initializeRepository } from '../src/workspace/repositories.js';
 
 test('new repository initialization preserves files and refuses an existing repository', async (t) => {
@@ -53,4 +55,74 @@ test('configured remote credentials are redacted from local API results', async 
   assert.deepEqual(remote.urls, ['https://example.invalid/owner/repo.git']);
   assert.deepEqual(remote.pushUrls, remote.urls);
   assert.match(remote.revision, /^[a-f0-9]{64}$/);
+});
+
+test('history shows a healthy unborn repository as empty and surfaces a damaged branch ref', async t => {
+  const { root } = await createGitFixture(t);
+  assert.deepEqual(await getHistory(root), []);
+  const refs = path.join(root, '.git', 'refs', 'heads');
+  await mkdir(refs, { recursive: true });
+  await writeFile(path.join(refs, 'main'), 'invalid synthetic reference\n');
+  await assert.rejects(getHistory(root), /Git history failed|not a usable Git repository/i);
+});
+
+test('POSIX literal backslashes and slash-separated paths remain distinct', {
+  skip: process.platform === 'win32' && 'Literal backslashes require POSIX filenames.',
+}, async t => {
+  const { root, git } = await createGitFixture(t);
+  const literal = 'folder\\file.txt';
+  const nested = 'folder/file.txt';
+  await mkdir(path.join(root, 'folder'));
+  await writeFile(path.join(root, literal), 'literal before\n');
+  await writeFile(path.join(root, nested), 'nested before\n');
+  git(['add', '--', literal, nested]);
+  git(['commit', '-qm', 'initial']);
+  await writeFile(path.join(root, literal), 'literal after\n');
+  await writeFile(path.join(root, nested), 'nested after\n');
+  const diff = await getDiff(root, { path: literal });
+  assert.match(diff, /\+literal after/);
+  assert.doesNotMatch(diff, /nested after/);
+  await stagePaths(root, [literal]);
+  assert.deepEqual(git(['diff', '--cached', '--name-only', '-z']).split('\0').filter(Boolean), [literal]);
+});
+
+test('staged review digests a synthetic index whose raw diff exceeds the previous 1 MiB limit', async t => {
+  const { root } = await createGitFixture(t);
+  const native = (args, input) => execFileSync('git', args, {
+    cwd: root, encoding: 'utf8', input, maxBuffer: 4 * 1024 * 1024,
+  });
+  const object = native(['hash-object', '-w', '--stdin'], 'synthetic\n').trim();
+  const paths = Array.from({ length: 4000 }, (_, index) => 'review-' + index + '-' + 'x'.repeat(185) + '.txt');
+  native(['update-index', '--index-info'], paths.map(name => '100644 ' + object + '\t' + name + '\n').join(''));
+  const raw = native(['diff', '--cached', '--raw', '-z', '--no-abbrev', '--no-renames', '--']);
+  assert.ok(Buffer.byteLength(raw) > 1024 * 1024);
+  const before = await getStagedRevision(root);
+  assert.match(before, /^[a-f0-9]{64}$/);
+  native(['update-index', '--force-remove', '--', paths[0]]);
+  assert.notEqual(await getStagedRevision(root), before);
+});
+
+test('branch metadata keeps native output and current flags for unborn, checked out, ambiguous and detached refs', async t => {
+  const { root, git } = await createGitFixture(t);
+  function nativeBranches() {
+    const current = git(['branch', '--show-current']).trim();
+    return git(['branch', '--format=%(refname:short)', '--no-color']).split(/\r?\n/).filter(Boolean)
+      .map(name => ({ name, current: name === current }));
+  }
+
+  assert.deepEqual(await getBranches(root), []);
+  await writeFile(path.join(root, 'note.txt'), 'synthetic');
+  git(['add', '--', 'note.txt']);
+  git(['commit', '-qm', 'initial']);
+  git(['branch', 'feature/topic']);
+  git(['config', 'branch.sort', '-refname']);
+  assert.deepEqual(await getBranches(root), nativeBranches());
+  assert.equal((await getBranches(root)).find(branch => branch.current)?.name, 'main');
+
+  git(['tag', 'main']);
+  assert.deepEqual(await getBranches(root), nativeBranches());
+  git(['switch', '-q', '--detach', 'HEAD']);
+  const detached = await getBranches(root);
+  assert.deepEqual(detached, nativeBranches());
+  assert.equal(detached.some(branch => branch.current), false);
 });
